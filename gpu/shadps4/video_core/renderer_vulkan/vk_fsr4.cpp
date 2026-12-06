@@ -63,6 +63,7 @@ struct Fsr4Upscaler::Impl {
     ffxContext context{};
     bool context_ok = false;
     int model = -1;
+    bool inverted = false; ///< pes: the context was created for reversed Z
     u32 out_width = 0, out_height = 0;
     std::string problem;
     bool fatal = false;
@@ -113,7 +114,7 @@ struct Fsr4Upscaler::Impl {
         fatal |= permanent;
     }
 
-    bool CreateBackend(int preset, u32 ow, u32 oh) {
+    bool CreateBackend(int preset, u32 ow, u32 oh, bool depth_inverted) {
         FfxFsr4V07AssetSet assets{};
         if (!ffxFsr4V07BuildAssetSet(ModelPreset(preset), ow, oh, &assets)) {
             Fail("output size is not supported by the v07 model", true);
@@ -191,7 +192,10 @@ struct Fsr4Upscaler::Impl {
 
         ffxCreateContextDescUpscale desc{};
         desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-        desc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+        // pes: PES draws reversed Z. The v07 provider keeps the flag (its model reads depth
+        // as given), but the context states the convention as DLSS's does.
+        desc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE |
+                     (depth_inverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u);
         // Any preset's render size fits: the context is not recreated for a size change.
         desc.maxRenderSize = {(ow + 7) & ~7u, (oh + 7) & ~7u};
         desc.maxUpscaleSize = {(ow + 7) & ~7u, (oh + 7) & ~7u};
@@ -204,6 +208,7 @@ struct Fsr4Upscaler::Impl {
         }
         context_ok = true;
         model = preset;
+        inverted = depth_inverted;
         out_width = ow;
         out_height = oh;
         std::printf("Upscaler: FSR 4 v07 INT8 %s model, %s tier, output %ux%u\n",
@@ -293,9 +298,9 @@ struct Fsr4Upscaler::Impl {
         }
         const int preset = std::clamp(f.preset, 0, 4);
         if (!context_ok || preset != model || f.output.width != out_width ||
-            f.output.height != out_height) {
+            f.output.height != out_height || f.depth_inverted != inverted) {
             Destroy(true);
-            if (!CreateBackend(preset, f.output.width, f.output.height)) {
+            if (!CreateBackend(preset, f.output.width, f.output.height, f.depth_inverted)) {
                 Destroy(true);
                 return false;
             }

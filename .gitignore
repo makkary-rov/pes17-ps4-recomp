@@ -24,3 +24,7 @@ src/title/generated/
 last_run.log
 
 game-data/
+
+# FSR 4 model assets (tools/fetch_fsr4_assets.sh), not redistributed here
+fsr4_shaders/
+fsr4_411/
