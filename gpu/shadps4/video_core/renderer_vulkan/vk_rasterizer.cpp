@@ -1783,14 +1783,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (pipeline->GetGraphicsKey().motion_vectors) {
         object_motion->BindAddresses(pipeline->GetLayout());
     }
-    // pes: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
-    // full-screen quad leaves an edge column unwritten).
+    // pes: jitter everything drawn on screen before the upscale: the scene depth, the other
+    // 16:9 depth targets and the screen-space passes (ScreenDepthJitter, ScreenPass). Shadow
+    // maps (not 16:9) stay unjittered.
     TraceScenePass(pipeline, false);
     draw_jitter = {};
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
         draw_jitter = upscaler->Jitter();
     } else if (upscaler->Enabled() && db_desc.first && ScreenDepthJitter()) {
+        draw_jitter = upscaler->Jitter();
+    } else if (upscaler->Enabled() && ScreenPass()) {
         draw_jitter = upscaler->Jitter();
     }
     NoteJitterDraw();
@@ -4378,14 +4381,17 @@ void Rasterizer::UpdateViewportScissorState() const {
             // shift as jittering the projection.
             // pes: the jitter is in render pixels (the upscaler's input); a pass drawn at
             // another size (the G-buffer stays 1920x1080 at every preset) shifts by the
-            // same fraction of the screen, not by the same number of its own pixels.
+            // same fraction of the screen, not by the same number of its own pixels. The
+            // viewport spans the screen in the pass's own pixels: 1920x1080 for the G-buffer,
+            // 960x540 for the game's half-size passes (which a fixed 1920 shifted twice too far).
             const auto& pes_settings = PesSettings::Get();
             const float render_w = float(pes_settings.active_render_width.load());
             const float render_h = float(pes_settings.active_render_height.load());
-            const float jitter_x = render_w > 0.0f
-                ? draw_jitter[0] * target_scale[0] * 1920.0f / render_w : draw_jitter[0];
-            const float jitter_y = render_h > 0.0f
-                ? draw_jitter[1] * target_scale[1] * 1080.0f / render_h : draw_jitter[1];
+            const float screen_w = std::abs(xscale) * 2.0f, screen_h = std::abs(yscale) * 2.0f;
+            const float jitter_x = render_w > 0.0f && screen_w > 0.0f
+                ? draw_jitter[0] * target_scale[0] * screen_w / render_w : draw_jitter[0];
+            const float jitter_y = render_h > 0.0f && screen_h > 0.0f
+                ? draw_jitter[1] * target_scale[1] * screen_h / render_h : draw_jitter[1];
             viewport.x = (xoffset - xscale) * target_scale[0] + target_offset[0] + jitter_x;
             viewport.y = (yoffset - yscale) * target_scale[1] + target_offset[1] + jitter_y;
             viewport.width = xscale * 2.0f * target_scale[0];
@@ -4831,16 +4837,30 @@ void Rasterizer::NoteJitterDraw() {
 // 1920x1080 with ~600 draws a frame, among them the LED board text, and a half-size 960x540
 // one) must move with the scene's jitter, or its depth test against the jittered board fails
 // on some jitter phases and the text vanishes every other frame. Shadow maps (4096x2048,
-// 2048x2048: not 16:9) are not on screen and stay unjittered. Full-screen passes without a
-// real depth test stay unjittered (a shifted full-screen quad leaves an edge column).
+// 2048x2048: not 16:9) are not on screen and stay unjittered.
 bool Rasterizer::ScreenDepthJitter() {
     const auto& size = texture_cache.GetImage(db_desc.first).info.size;
     if (size.width == 0 || u64(size.width) * 9 != u64(size.height) * 16) return false;
+    // Only depth-tested draws: draws there without a depth test (about a third, with more
+    // than 6 indices) are screen-space passes such as the shadow mask, which must stay on the
+    // pixels they shade; jittered, the shadows flickered.
     const auto& regs = Regs();
-    if (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1) return true;
     const auto func = regs.depth_control.depth_func;
     return regs.depth_control.depth_enable && func != AmdGpu::CompareFunc::Always &&
            func != AmdGpu::CompareFunc::Never;
+}
+
+// pes: also jitter screen-space passes (full-screen draws, no depth test) on a 16:9 target
+// before the upscale (Jitter() is zero after it: post-processing and UI stay put). A pass
+// that rebuilds positions from its interpolated screen coordinates and the jittered depth
+// (PES's deferred shadows) then pairs each pixel with the surface point that depth was
+// drawn at; unjittered, the mismatch crossed the shadow bias on the pitch and the
+// floodlight shadows and the whole pitch flickered under every upscaler.
+bool Rasterizer::ScreenPass() {
+    const auto& id = db_desc.first ? db_desc.first : cb_descs[0].first;
+    if (!id) return false;
+    const auto& size = texture_cache.GetImage(id).info.size;
+    return size.width != 0 && u64(size.width) * 9 == u64(size.height) * 16;
 }
 
 void Rasterizer::ReportJitterDraws() {

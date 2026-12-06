@@ -465,6 +465,7 @@ private:
         std::map<std::pair<u64, u32>, OtherDepth> other;
     } jitter_stats;
     bool ScreenDepthJitter();
+    bool ScreenPass();
     void NoteJitterDraw();
     void ReportJitterDraws();
     struct ConstRowEntry { u64 frame = 0; std::array<u8, 272> data{}; };
