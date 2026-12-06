@@ -1790,6 +1790,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
         draw_jitter = upscaler->Jitter();
+    } else if (upscaler->Enabled() && db_desc.first && ScreenDepthJitter()) {
+        draw_jitter = upscaler->Jitter();
     }
     NoteJitterDraw();
     UpdateDynamicState(pipeline, is_indexed);
@@ -4813,6 +4815,32 @@ void Rasterizer::NoteJitterDraw() {
     jitter_stats.depth += db ? 1 : 0;
     jitter_stats.scene += db && db == camera_motion->Depth() ? 1 : 0;
     jitter_stats.jittered += draw_jitter[0] != 0.0f || draw_jitter[1] != 0.0f ? 1 : 0;
+    if (db && db != camera_motion->Depth() && jitter_stats.other.size() < 64) {
+        const auto& info = texture_cache.GetImage(db).info;
+        const auto& dc = Regs().depth_control;
+        auto& entry = jitter_stats.other[{info.guest_address, (info.size.width << 16) |
+                                          info.size.height}];
+        ++entry.draws;
+        entry.small += Regs().num_indices <= 6 ? 1 : 0;
+        entry.tested += dc.depth_enable ? 1 : 0;
+        entry.funcs |= dc.depth_enable ? 1u << u32(dc.depth_func) : 0u;
+    }
+}
+
+// pes: geometry on the game's other screen-space depth targets (a second full-size depth at
+// 1920x1080 with ~600 draws a frame, among them the LED board text, and a half-size 960x540
+// one) must move with the scene's jitter, or its depth test against the jittered board fails
+// on some jitter phases and the text vanishes every other frame. Shadow maps (4096x2048,
+// 2048x2048: not 16:9) are not on screen and stay unjittered. Full-screen passes without a
+// real depth test stay unjittered (a shifted full-screen quad leaves an edge column).
+bool Rasterizer::ScreenDepthJitter() {
+    const auto& size = texture_cache.GetImage(db_desc.first).info.size;
+    if (size.width == 0 || u64(size.width) * 9 != u64(size.height) * 16) return false;
+    const auto& regs = Regs();
+    if (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1) return true;
+    const auto func = regs.depth_control.depth_func;
+    return regs.depth_control.depth_enable && func != AmdGpu::CompareFunc::Always &&
+           func != AmdGpu::CompareFunc::Never;
 }
 
 void Rasterizer::ReportJitterDraws() {
@@ -4823,8 +4851,14 @@ void Rasterizer::ReportJitterDraws() {
                     "(jitter %.3f %.3f, depth id %u)\n",
                     (unsigned long long)jitter_stats.frames, jitter_stats.depth, jitter_stats.scene,
                     jitter_stats.jittered, j[0], j[1], camera_motion->Depth().index);
+        for (const auto& [key, e] : jitter_stats.other) {
+            std::printf("JitterStats:   other depth %#llx %ux%u: %u draws, %u small, %u tested, "
+                        "funcs %#x\n", (unsigned long long)key.first, key.second >> 16,
+                        key.second & 0xffff, e.draws, e.small, e.tested, e.funcs);
+        }
         std::fflush(stdout);
     }
+    jitter_stats.other.clear();
     ++jitter_stats.frames;
     jitter_stats.depth = jitter_stats.scene = jitter_stats.jittered = 0;
 }

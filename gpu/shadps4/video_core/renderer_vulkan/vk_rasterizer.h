@@ -459,7 +459,12 @@ private:
     void NoteSceneTraceColor(const VideoCore::Image& color, bool blended, bool composite);
     std::unique_ptr<TemporalUpscaler> upscaler; // pes: FSR (docs/upscaler.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
-    struct JitterStats { u64 frames = 0; u32 depth = 0, scene = 0, jittered = 0; } jitter_stats;
+    struct OtherDepth { u32 draws = 0, small = 0, tested = 0, funcs = 0; };
+    struct JitterStats {
+        u64 frames = 0; u32 depth = 0, scene = 0, jittered = 0;
+        std::map<std::pair<u64, u32>, OtherDepth> other;
+    } jitter_stats;
+    bool ScreenDepthJitter();
     void NoteJitterDraw();
     void ReportJitterDraws();
     struct ConstRowEntry { u64 frame = 0; std::array<u8, 272> data{}; };
