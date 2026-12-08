@@ -5,6 +5,12 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <string>
+
+#include "pes_settings.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/types.h"
@@ -111,6 +117,43 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
     const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
     ASSERT_MSG(num_physical_devices > 0, "No physical devices found");
     LOG_INFO(Render_Vulkan, "Found {} physical devices", num_physical_devices);
+
+    // pes: list the devices, and pick one by the gpu setting (PES_GPU) unless PES_GPU_ID chose
+    // an index: "integrated", "discrete", a list number or part of the name.
+    {
+        const std::string want = [] {
+            std::string s = PesSettings::Get().gpu;
+            for (char& c : s) {
+                c = char(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return s;
+        }();
+        s32 picked = -1;
+        for (size_t i = 0; i < num_physical_devices; ++i) {
+            const auto p = physical_devices[i].getProperties();
+            std::string name = p.deviceName.data();
+            std::printf("GPU %zu: %s (%s)\n", i, name.c_str(), vk::to_string(p.deviceType).c_str());
+            for (char& c : name) {
+                c = char(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (physical_device_index >= 0 || picked >= 0 || want.empty() || want == "auto") {
+                continue;
+            }
+            const bool number = std::all_of(want.begin(), want.end(),
+                                            [](char c) { return c >= '0' && c <= '9'; });
+            if ((number && std::stoul(want) == i) ||
+                (want == "integrated" && p.deviceType == vk::PhysicalDeviceType::eIntegratedGpu) ||
+                (want == "discrete" && p.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) ||
+                (!number && name.find(want) != std::string::npos)) {
+                picked = s32(i);
+            }
+        }
+        if (picked >= 0) {
+            physical_device_index = picked;
+        } else if (physical_device_index < 0 && !want.empty() && want != "auto") {
+            std::printf("GPU: no device matches gpu=%s; using the strongest\n", want.c_str());
+        }
+    }
 
     if (physical_device_index < 0) {
         std::vector<

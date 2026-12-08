@@ -186,6 +186,33 @@ Scheduler::~Scheduler() {
 #endif
 }
 
+/// pes PES_TRACE_RENDERING=1: each render pass's attachments, printed (and flushed) just before
+/// vkCmdBeginRendering, so a driver crash inside it is preceded by the pass that caused it.
+static void TraceBeginRendering(const vk::RenderingInfo& info) {
+    static const bool on = std::getenv("PES_TRACE_RENDERING") != nullptr;
+    if (!on) {
+        return;
+    }
+    const auto view = [](const vk::RenderingAttachmentInfo* a) {
+        if (!a) {
+            return std::string("-");
+        }
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s/%s/%s", a->imageView ? "view" : "NULL",
+                      vk::to_string(a->imageLayout).c_str(), vk::to_string(a->loadOp).c_str());
+        return std::string(text);
+    };
+    std::string colors;
+    for (u32 i = 0; i < info.colorAttachmentCount; ++i) {
+        colors += (i ? " " : "") + view(&info.pColorAttachments[i]);
+    }
+    std::fprintf(stderr, "BeginRendering: %ux%u layers %u, colors [%s], depth %s, stencil %s\n",
+                 info.renderArea.extent.width, info.renderArea.extent.height, info.layerCount,
+                 colors.c_str(), view(info.pDepthAttachment).c_str(),
+                 view(info.pStencilAttachment).c_str());
+    std::fflush(stderr);
+}
+
 void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
@@ -246,6 +273,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     };
 
     if (workers.empty()) {
+        TraceBeginRendering(rendering_info);
         current_cmdbuf.beginRendering(rendering_info);
         return;
     }
@@ -259,6 +287,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         if (info.pStencilAttachment) {
             info.pStencilAttachment = &stencil_attachment;
         }
+        TraceBeginRendering(info);
         cmdbuf.beginRendering(info);
     });
 }

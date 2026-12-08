@@ -20,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" const void* crash_win_guest(size_t* size); // src/win32_crash.c
+
 namespace PesProfiler {
 namespace {
 
@@ -128,6 +130,9 @@ void Dump(const char* path, const std::map<std::vector<uint64_t>, uint64_t>& sta
     if (!f) return;
     std::fprintf(f, "# pes profile: %llu samples, 1 ms interval; module %p\n", (unsigned long long)total,
                  (void*)GetModuleHandleW(nullptr));
+    size_t guest_size = 0;
+    const void* guest = crash_win_guest(&guest_size);
+    std::fprintf(f, "# guest %p size %llx\n", guest, (unsigned long long)guest_size);
     for (const auto& t : targets) {
         const auto it = per_thread.find(t.id);
         std::fprintf(f, "# thread %lu '%s' %llu samples\n", t.id, t.name.c_str(),

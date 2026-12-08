@@ -262,6 +262,7 @@ void TextureCache::NoteDownload(ImageId image_id) {
 
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
+    image.guest_hashes_current = false; // its guest memory is about to change
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return;
     }
@@ -340,6 +341,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
 
 bool TextureCache::WriteBackTiledImage(ImageId image_id) {
     Image& image = slot_images[image_id];
+    image.guest_hashes_current = false; // its guest memory is about to change
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return true; // guest memory already holds its contents
     }
@@ -1131,6 +1133,51 @@ void TextureCache::RefreshImage(Image& image) {
         return;
     }
     PesStats::Timer timer{PesStats::t_refresh};
+    // pes: PES_FRAME_STATS: which large images are refreshed, why (flags on entry) and how
+    // often they really upload; reported every 5 s.
+    struct BigRefresh {
+        u64 calls, uploads, flags_or, ns;
+        u32 w, h, size;
+        vk::Format format;
+        AmdGpu::TileMode tile;
+    };
+    static const bool big_stats = std::getenv("PES_FRAME_STATS") != nullptr;
+    static std::map<VAddr, BigRefresh> big;
+    static auto big_window = std::chrono::steady_clock::now();
+    const auto big_start = std::chrono::steady_clock::now();
+    const bool big_track = big_stats && image.info.guest_size >= 4u << 20;
+    const u32 big_flags = u32(image.flags);
+    bool big_uploaded = false;
+    SCOPE_EXIT {
+        if (!big_track) {
+            return;
+        }
+        auto& b = big[image.info.guest_address];
+        ++b.calls;
+        b.uploads += big_uploaded ? 1 : 0;
+        b.flags_or |= big_flags;
+        b.ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - big_start)
+                        .count());
+        b.w = image.info.size.width;
+        b.h = image.info.size.height;
+        b.size = image.info.guest_size;
+        b.format = image.info.pixel_format;
+        b.tile = image.info.tile_mode;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - big_window >= std::chrono::seconds(5)) {
+            const double secs = std::chrono::duration<double>(now - big_window).count();
+            for (const auto& [addr, e] : big) {
+                std::printf("Big refresh: %#llx %ux%u %s tile %u %.1f MB: %.1f/s calls, %.1f/s uploads, "
+                            "%.2f ms/s on CPU, flags seen %#llx\n",
+                            (unsigned long long)addr, e.w, e.h, vk::to_string(e.format).c_str(),
+                            u32(e.tile), e.size / 1048576.0, e.calls / secs, e.uploads / secs,
+                            e.ns / 1e6 / secs, (unsigned long long)e.flags_or);
+            }
+            big.clear();
+            big_window = now;
+        }
+    };
 
     RENDERER_TRACE;
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
@@ -1149,6 +1196,13 @@ void TextureCache::RefreshImage(Image& image) {
     const u32 num_mips = image.info.resources.levels;
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    // pes: CPU writes into a write-protected image untrack it (clearing guest_hashes_current),
+    // so while it stays whole-tracked its guest memory is what was hashed last time.
+    const bool whole_tracked = WriteTracking() && image.track_addr == image.info.guest_address &&
+                               image.track_addr_end ==
+                                   image.info.guest_address + image.info.guest_size;
+    const bool reuse_hashes = image.guest_hashes_current && whole_tracked &&
+                              image.mip_hashes.size() >= num_mips;
 
     PesStats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
@@ -1167,7 +1221,8 @@ void TextureCache::RefreshImage(Image& image) {
         // contents with stale guest memory (a 1x1 exposure texture computed once: the
         // character creation preview went black after one frame).
         const u8* mip_addr = std::bit_cast<u8*>(image.info.guest_address) + mip_offset;
-        const u64 mip_hash = XXH3_64bits(mip_addr, mip_size);
+        const u64 mip_hash =
+            reuse_hashes ? image.mip_hashes[m] : XXH3_64bits(mip_addr, mip_size);
         if (is_gpu_modified && !is_gpu_dirty && image.mip_hashes[m] == mip_hash) {
             continue;
         }
@@ -1190,6 +1245,7 @@ void TextureCache::RefreshImage(Image& image) {
         });
     }
 
+    image.guest_hashes_current = whole_tracked;
     if (image_copies.empty()) {
         image.flags &= ~ImageFlagBits::Dirty;
         return;
@@ -1204,6 +1260,7 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
+    big_uploaded = true;
     runtime.UploadImage(&image, buffer, image_copies);
 }
 
@@ -1330,6 +1387,7 @@ void TextureCache::TrackImageTail(ImageId image_id) {
 
 void TextureCache::UntrackImage(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.guest_hashes_current = false;
     if (!image.IsTracked()) {
         return;
     }
@@ -1344,6 +1402,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
 
 void TextureCache::UntrackImageHead(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.guest_hashes_current = false;
     const auto image_begin = image.info.guest_address;
     if (!image.IsTracked() || image_begin < image.track_addr) {
         return;
@@ -1362,6 +1421,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
 
 void TextureCache::UntrackImageTail(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.guest_hashes_current = false;
     const auto image_end = image.info.guest_address + image.info.guest_size;
     if (!image.IsTracked() || image.track_addr_end < image_end) {
         return;

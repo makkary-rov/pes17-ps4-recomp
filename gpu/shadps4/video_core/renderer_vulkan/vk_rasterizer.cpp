@@ -3829,6 +3829,15 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         attachment.image_layout = image->backing->state.layout;
         attachment.clear_value = clear_value.color.uint32;
         attachment.is_clear = is_clear;
+        // pes PES_TRACE_RENDERING (with Scheduler::BeginRendering's trace): the target's formats.
+        if (static const bool trace = std::getenv("PES_TRACE_RENDERING") != nullptr; trace) {
+            std::fprintf(stderr, "Render target: cb %u %ux%u image %s tile %u, view %s, usage %s\n",
+                         cb, image->info.size.width, image->info.size.height,
+                         vk::to_string(image->info.pixel_format).c_str(),
+                         u32(image->info.tile_mode), vk::to_string(image_view.info.format).c_str(),
+                         vk::to_string(image->usage_flags).c_str());
+            std::fflush(stderr);
+        }
 
         if (reduced) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);

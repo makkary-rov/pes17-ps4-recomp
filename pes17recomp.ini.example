@@ -32,6 +32,7 @@
 ; debug_camera=0  ; free camera (Cross + L3)
 ; debug_menu=0  ; debug menu (needs font files)
 ; fullscreen=0  ; borderless fullscreen at the desktop size (F11 toggles)
+; gpu=auto  ; graphics card on start: auto (strongest), integrated, discrete, part of its name (intel, rtx), or its number from the log
 ; live_resolution=0  ; 0 off, 1 on, auto (strong discrete GPUs); applied on restart
 ; output_res=1920x1080  ; output size, one of the menu's sizes
 ; model_lod=0  ; -2 highest .. 2 lowest, 0 the game's own

@@ -193,6 +193,11 @@ public:
     };
     std::deque<BackingImage> backing_images;
     boost::container::static_vector<u64, 16> mip_hashes{};
+    /// pes: mip_hashes still describe guest memory: taken while the whole image was write-
+    /// protected, and nothing has unprotected it or stored into it since. RefreshImage then
+    /// reuses them instead of hashing tens of MB of untouched guest memory again (a GPU-written
+    /// 4096x2048 texture re-uploaded every frame cost ~5 ms of CPU per frame).
+    bool guest_hashes_current = false;
     u64 lru_id{};
     u64 hash{};
 

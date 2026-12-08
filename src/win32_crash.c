@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "crash_win.h"
 
 static const void *guest_base;
@@ -12,6 +13,12 @@ static volatile LONG counter;
 void crash_win_set_guest(const void *base, size_t size) {
     guest_base = base;
     guest_size = size;
+}
+
+/* For the sampling profiler: where the guest image lies, to tell guest frames apart. */
+const void *crash_win_guest(size_t *size) {
+    if (size) *size = guest_size;
+    return guest_base;
 }
 
 void crash_win_init(void) {}
@@ -92,8 +99,53 @@ static void report(DWORD pid, DWORD tid, EXCEPTION_POINTERS *e) {
     const uintptr_t base = (uintptr_t)guest_base;
     if (guest_base && rip >= base && rip - base < guest_size) {
         fprintf(stderr, " guest offset 0x%llx", (unsigned long long)(rip - base));
+    } else {
+        /* Host code: the module and offset (a driver DLL, the runtime, the exe). */
+        HMODULE module = NULL;
+        char name[MAX_PATH];
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)(uintptr_t)rip, &module) &&
+            GetModuleFileNameA(module, name, sizeof(name))) {
+            fprintf(stderr, " in %s+0x%llx", name, (unsigned long long)(rip - (uintptr_t)module));
+        }
+    }
+    {
+        char thread_name[64] = "";
+        PWSTR desc = NULL;
+        HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+        if (thread && SUCCEEDED(GetThreadDescription(thread, &desc)) && desc) {
+            WideCharToMultiByte(CP_UTF8, 0, desc, -1, thread_name, sizeof(thread_name), NULL, NULL);
+            LocalFree(desc);
+        }
+        if (thread) CloseHandle(thread);
+        if (thread_name[0]) fprintf(stderr, " thread '%s'", thread_name);
     }
     fprintf(stderr, "\n");
+    /* The host call stack (x64 unwind data; stops at code without it, such as guest code):
+       module+offset per frame, for llvm-symbolizer on the exe. */
+    if (e->ContextRecord) {
+        CONTEXT ctx = *e->ContextRecord;
+        for (int depth = 0; depth < 32 && ctx.Rip; ++depth) {
+            HMODULE module = NULL;
+            char name[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)(uintptr_t)ctx.Rip, &module)) {
+                GetModuleFileNameA(module, name, sizeof(name));
+            }
+            const char *leaf = strrchr(name, '\\');
+            fprintf(stderr, "Crash:   #%d %s+0x%llx\n", depth, leaf ? leaf + 1 : name,
+                    (unsigned long long)(ctx.Rip - (uintptr_t)module));
+            DWORD64 image_base = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, NULL);
+            if (!fn) break;
+            PVOID handler_data = NULL;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data,
+                             &establisher, NULL);
+        }
+    }
     fflush(stderr);
 }
 

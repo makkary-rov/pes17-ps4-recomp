@@ -173,15 +173,36 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
 
     constexpr auto tiling = vk::ImageTiling::eOptimal;
     const auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
-    const vk::PhysicalDeviceImageFormatInfo2 format_info{
+    vk::PhysicalDeviceImageFormatInfo2 format_info{
         .format = supported_format,
         .type = ConvertImageType(info.type),
         .tiling = tiling,
         .usage = usage_flags,
         .flags = flags,
     };
-    const auto image_format_properties =
+    auto image_format_properties =
         instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    // pes: some drivers (Intel UHD) reject storage usage on sRGB formats even with
+    // ExtendedUsage. Creating the image anyway is undefined (the Intel driver crashed while
+    // recording); without storage usage it is valid, and storage views of it are not made.
+    if (image_format_properties.result == vk::Result::eErrorFormatNotSupported &&
+        (usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        auto retry = format_info;
+        retry.usage &= ~vk::ImageUsageFlagBits::eStorage;
+        const auto retried = instance.GetPhysicalDevice().getImageFormatProperties2(retry);
+        if (retried.result == vk::Result::eSuccess) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG_WARNING(Render_Vulkan, "image format {}: storage usage not supported, dropped",
+                            vk::to_string(supported_format));
+            }
+            format_info = retry;
+            usage_flags = retry.usage;
+            format_features = FormatFeatureFlags(usage_flags);
+            image_format_properties = retried;
+        }
+    }
     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
                   vk::to_string(supported_format), vk::to_string(format_info.type),

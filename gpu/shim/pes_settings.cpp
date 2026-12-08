@@ -71,6 +71,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps = i != 0;
     } else if (key == "frame_gen") {
         v.frame_gen = i != 0;
+    } else if (key == "gpu") {
+        std::snprintf(v.gpu, sizeof(v.gpu), "%s", value.empty() ? "auto" : value.c_str());
     } else if (key == "menu_pos") {
         float x = -1.0f, y = -1.0f;
         if (std::sscanf(value.c_str(), "%f,%f", &x, &y) == 2 && x >= 0.0f && x <= 1.0f && y >= 0.0f &&
@@ -228,7 +230,7 @@ void Load() {
         {"PES_FSR_SHARPNESS", "sharpness"},        {"PES_JITTER", "jitter"},
         {"PES_REACTIVE", "reactive"},              {"PES_REACTIVE_SCALE", "reactive_scale"},
         {"PES_REACTIVE_THRESHOLD", "reactive_threshold"}, {"PES_REACTIVE_MAX", "reactive_max"},
-        {"PES_DLSS_PRESET", "dlss_preset"},      {"PES_FRAMEGEN", "frame_gen"},
+        {"PES_DLSS_PRESET", "dlss_preset"},      {"PES_FRAMEGEN", "frame_gen"}, {"PES_GPU", "gpu"},
         {"PES_UPSCALE_PRESET", "preset"},            {"PES_OBJECT_MOTION", "object_motion"},
     };
     for (const auto& [env, key] : env_keys) {
