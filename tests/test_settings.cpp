@@ -128,6 +128,22 @@ int main() {
     for (int e = 0; e < PesSettings::EffectCount; ++e) {
         if (std::string(PesSettings::Effects[e].key) == "effect_motion_blur") assert(!s.effects[e]);
     }
+    // 0.2: the window also writes frame_gen and the 1440p, 4K and 21:9 sizes (launcher/settings_model.c
+    // PesResolutions); each must be an output size the game renders.
+    {
+        static const int sizes[][2] = {{2560, 1440}, {3840, 2160}, {2560, 1080}, {3440, 1440}, {3840, 1600}, {5120, 2160}};
+        for (const auto& size : sizes) {
+            {
+                std::ofstream file(path);
+                file << "output_res=" << size[0] << "x" << size[1] << "\nupscaler=dlss\npreset=0\nframe_gen=1\n";
+            }
+            s.output_res = PesSettings::OutputDefault;
+            s.frame_gen = false;
+            PesSettings::Load();
+            assert(PesSettings::OutputWidths[s.output_res] == size[0] && PesSettings::OutputHeights[s.output_res] == size[1]);
+            assert(s.upscaler == PesSettings::UpscalerDlss && s.preset == PesSettings::NativeAA && s.frame_gen);
+        }
+    }
     std::filesystem::remove(temporary);
     std::puts("PASS: settings save keeps other keys, menu position");
     std::puts("PASS: display lines from the settings window are read by the game");

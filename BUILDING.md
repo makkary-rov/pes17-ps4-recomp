@@ -109,7 +109,7 @@ Environment switches for diagnosis (all off or default unless set):
 People who only want to play download a zip from the Releases page; nothing is installed or built. To make that zip (in the CLANG64 shell, after `./build.sh`):
 
 ```
-python3 scripts/make_release.py --python-embed <python-3.x.y-embed-amd64.zip> --version 0.1.0
+python3 scripts/make_release.py --python-embed <python-3.x.y-embed-amd64.zip> --version 0.2.0
 ```
 
-The embeddable Python package comes from python.org (Windows embeddable package, 64-bit); download it yourself and pass its path. The script copies the three programs, the DLLs they need (found with `objdump -p` in the MSYS2 `bin` folder), the preparation scripts, the licence texts and a `NOTICE-RELEASE.txt`, unpacks Python into `python\` (the launcher uses it before any Python on PATH) and writes `dist/2017RECOMP-<version>-windows.zip`. The zip contains no game files. Because the FFmpeg package is GPL-3.0-or-later, the zip as a whole is distributed under GPL-3.0-or-later terms; the source stays this repository.
+The embeddable Python package comes from python.org (Windows embeddable package, 64-bit); download it yourself and pass its path. The script copies the three programs, the DLLs they need (found with `objdump -p` in the MSYS2 `bin` folder), the preparation scripts, the licence texts and a `NOTICE-RELEASE.txt`, the FSR 4 v07 assets from `fsr4_shaders/` (MIT; run `FSR4_TIERS="1080 2160" tools/fetch_fsr4_assets.sh` first so 1440p, 4K and 21:9 outputs are covered), unpacks Python into `python\` (the launcher uses it before any Python on PATH) and writes `dist/2017RECOMP-<version>-windows.zip`. The zip contains no game files and no NVIDIA DLSS file (the script stops if it finds one; players add their own `nvngx_dlss.dll`). Because the FFmpeg package is GPL-3.0-or-later, the zip as a whole is distributed under GPL-3.0-or-later terms; the source stays this repository.

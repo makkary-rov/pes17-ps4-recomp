@@ -61,15 +61,22 @@ Prefer to build from source? Follow [BUILDING.md](BUILDING.md): install the MSYS
 | Area | What you get |
 |---|---|
 | Frame rate | 60 FPS in menus and gameplay (30 FPS selectable), pre-match cutscenes keep the game's own 30 FPS |
-| Display | Windowed, borderless or exclusive fullscreen, output resolution, V-Sync |
-| Upscaling | FSR 3.1 (off, or four quality modes) |
+| Display | Windowed, borderless or exclusive fullscreen, V-Sync, output resolutions from 640x480 to 3840x2160 (4K) plus 21:9 ultrawide (2560x1080, 3440x1440, 3840x1600, 5120x2160) |
+| Upscaling | FSR 3.1, FSR 4 (INT8), TAA, or DLSS with your own DLL (see below); Native AA and four quality presets |
+| Frame generation | FSR 3.1 frame generation (opt-in, needs an upscaler); it pauses itself while the GPU cannot keep up |
 | Input | Keyboard with rebinding, and gamepads through SDL3 |
 | Audio | Selectable buffer size, ATRAC9 music and sound |
 | Saves | Local save data and trophies in a user folder, nothing leaves your PC |
 
-### Known limits of 0.1
+### DLSS and FSR 4
 
-This is a first release. Expect rough edges: occasional start-up crashes, a graphics driver reset on some NVIDIA setups, and gameplay that can run slightly fast at 60 FPS. [STATUS.md](STATUS.md) lists the milestones and what is still open.
+- **DLSS is not included**: NVIDIA's licence does not allow it in a GPL release. To use it on an RTX GPU, get the latest 310.x `nvngx_dlss.dll` (tested with 310.9.16; for example from NVIDIA's DLSS repository on GitHub, `lib/Windows_x86_64/rel/`) and put it next to `pes17recomp.exe`. Then choose DLSS in the settings window. The transformer model (K, chosen in the in-game menu) looks best; on RTX 20 and 30 cards Balanced or Performance is the better fit. Without the DLL the game uses FSR 3.1.
+- **FSR 4** ships in `fsr4_shaders\` (MIT licence). It needs a GPU with INT8 dot-product support; otherwise the game uses FSR 3.1. Outputs up to 3840x2160 are covered, 5120x2160 is not.
+- **FSR 4.1.1** is in the list but its files are not included (AMD's licence); without them the game uses FSR 3.1.
+
+### Known limits
+
+0.2 is still an early release. Expect rough edges: occasional start-up crashes, a graphics driver reset on some NVIDIA setups, and gameplay that can run slightly fast at 60 FPS. [STATUS.md](STATUS.md) lists the milestones and what is still open.
 
 ## FAQ
 

@@ -36,5 +36,50 @@ class AddPythonTests(unittest.TestCase):
                 mr.add_python(embed, Path(tmp) / "python")
 
 
+class Fsr4AssetTests(unittest.TestCase):
+    def folder(self, tmp, names):
+        src = Path(tmp) / "fsr4_shaders"
+        src.mkdir()
+        for name in names:
+            (src / name).write_text("x", encoding="utf-8")
+        return src
+
+    def test_assets_and_licence_are_copied_and_other_files_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.folder(tmp, ["LICENSE-FSR4-v07.txt", "rcas.spv", "fsr4_model_v07_i8_quality_1080_pass1.spv",
+                                    "fsr4_model_v07_i8_quality_initializers.bin",
+                                    "fsr4_model_v07_i8_quality_2160_pass1.spv.part", "notes.txt"])
+            dest = Path(tmp) / "out"
+            self.assertEqual(mr.add_fsr4(src, dest), ["1080"])
+            self.assertEqual(sorted(p.name for p in dest.iterdir()),
+                             ["LICENSE-FSR4-v07.txt", "fsr4_model_v07_i8_quality_1080_pass1.spv",
+                              "fsr4_model_v07_i8_quality_initializers.bin", "rcas.spv"])
+
+    def test_both_tiers_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.folder(tmp, ["LICENSE-FSR4-v07.txt", "fsr4_model_v07_i8_native_1080_pre.spv",
+                                    "fsr4_model_v07_i8_native_2160_pre.spv"])
+            self.assertEqual(mr.add_fsr4(src, Path(tmp) / "out"), ["1080", "2160"])
+
+    def test_missing_licence_or_1080_tier_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.folder(tmp, ["fsr4_model_v07_i8_native_1080_pre.spv"])
+            with self.assertRaises(SystemExit):
+                mr.add_fsr4(src, Path(tmp) / "out")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.folder(tmp, ["LICENSE-FSR4-v07.txt", "fsr4_model_v07_i8_native_2160_pre.spv"])
+            with self.assertRaises(SystemExit):
+                mr.add_fsr4(src, Path(tmp) / "out")
+
+    def test_nvidia_files_are_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            (stage / "sub").mkdir()
+            (stage / "pes17recomp.exe").write_text("x", encoding="utf-8")
+            self.assertEqual(mr.nvidia_files(stage), [])
+            (stage / "sub" / "NVNGX_DLSS.dll").write_text("x", encoding="utf-8")
+            self.assertEqual([p.name for p in mr.nvidia_files(stage)], ["NVNGX_DLSS.dll"])
+
+
 if __name__ == "__main__":
     unittest.main()

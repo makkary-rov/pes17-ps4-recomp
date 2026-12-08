@@ -5,10 +5,12 @@ bundled Python (so nobody has to install Python or MSYS2), the licence texts and
 Run in the MSYS2 CLANG64 shell after ./build.sh, with the embeddable Python package from python.org
 (python-3.x.y-embed-amd64.zip, downloaded by the person who makes the release):
 
-    python scripts/make_release.py --python-embed <python-embed-amd64.zip> [--version 0.1.0] [--out dist]
+    python scripts/make_release.py --python-embed <python-embed-amd64.zip> [--version 0.2.0] [--out dist]
 
 The zip holds no game files. Players still need their own copy of the game. The bundled DLLs come
 from the MSYS2 packages the programs were built with; their licences are listed in NOTICE-RELEASE.txt.
+The FSR 4 v07 assets (MIT, fetched by tools/fetch_fsr4_assets.sh) go in fsr4_shaders/. No NVIDIA DLSS
+DLL and no FSR 4.1.1 files are ever added: their licences do not allow it, so players add their own.
 """
 import argparse
 import re
@@ -44,6 +46,10 @@ Licences
   so this zip as a whole is distributed under GPL-3.0-or-later terms), Zydis (MIT), xxHash (BSD-2-Clause),
   libc++ and libunwind (Apache-2.0 with LLVM exceptions), and their own dependencies. Sources of those
   packages: https://packages.msys2.org/ (each package page links its source and licence).
+  fsr4_shaders\\ holds the FSR 4 v07 model assets built from AMD's FidelityFX SDK FSR 4 source, under
+  the MIT licence (fsr4_shaders\\LICENSE-FSR4-v07.txt).
+  No NVIDIA DLSS file is included. DLSS works only with an nvngx_dlss.dll the player puts next to
+  pes17recomp.exe; that file stays under NVIDIA's own licence and is not part of this release.
   python\\ is the embeddable Python from python.org, under the Python Software Foundation licence
   (python\\LICENSE.txt). It is used only for the one-time preparation of the game.
 
@@ -89,10 +95,35 @@ def add_python(embed_zip, dest):
         sys.exit("python.exe is missing from the Python package")
 
 
+FSR4_PREFIX = "fsr4_model_v07_i8_"
+FSR4_EXTRA = ("LICENSE-FSR4-v07.txt", "rcas.spv", "spd_auto_exposure.spv")
+
+
+def add_fsr4(src, dest):
+    """Copies the FSR 4 v07 assets (MIT) into dest and returns the output tiers found ("1080", "2160").
+    The licence and the 1080 tier are required; anything else in the folder is left out."""
+    if not (src / "LICENSE-FSR4-v07.txt").is_file():
+        sys.exit(f"{src} has no LICENSE-FSR4-v07.txt: run tools/fetch_fsr4_assets.sh")
+    files = [src / n for n in FSR4_EXTRA if (src / n).is_file()]
+    files += sorted(p for p in src.glob(FSR4_PREFIX + "*") if p.is_file() and p.suffix in (".spv", ".bin", ".json"))
+    tiers = [t for t in ("1080", "2160") if any(f"_{t}_" in p.name for p in files)]
+    if "1080" not in tiers:
+        sys.exit(f"{src} has no 1080 tier: run tools/fetch_fsr4_assets.sh")
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in files:
+        shutil.copy2(path, dest / path.name)
+    return tiers
+
+
+def nvidia_files(folder):
+    """NVIDIA NGX files (nvngx*) anywhere in folder: a release must have none."""
+    return [p for p in folder.rglob("*") if p.name.lower().startswith("nvngx")]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--python-embed", required=True, type=Path, help="python-3.x.y-embed-amd64.zip from python.org")
-    ap.add_argument("--version", default="0.1.0")
+    ap.add_argument("--version", default="0.2.0")
     ap.add_argument("--out", type=Path, default=ROOT / "dist")
     ap.add_argument("--dll-dir", type=Path, help="folder with the MSYS2 DLLs (default: the folder of objdump)")
     args = ap.parse_args()
@@ -127,6 +158,12 @@ def main():
     shutil.copytree(ROOT / "LICENSES", stage / "LICENSES")
     (stage / "NOTICE-RELEASE.txt").write_text(NOTICE, encoding="utf-8")
     add_python(args.python_embed, stage / "python")
+    tiers = add_fsr4(ROOT / "fsr4_shaders", stage / "fsr4_shaders")
+    if "2160" not in tiers:
+        print("note: no FSR 4 2160 tier, so FSR 4 cannot run at outputs wider than 1920 or taller than 1080 "
+              "(1440p, 4K, 21:9); FSR4_TIERS=\"1080 2160\" tools/fetch_fsr4_assets.sh adds it")
+    if nvidia_files(stage):
+        sys.exit(f"NVIDIA files in {stage}: they must not be shipped")
 
     archive = args.out / (name + ".zip")
     if archive.exists():
@@ -135,7 +172,7 @@ def main():
         for path in sorted(stage.rglob("*")):
             if path.is_file():
                 z.write(path, Path(name) / path.relative_to(stage))
-    print(f"PASS: {archive} ({archive.stat().st_size // 1024} KiB, {len(dlls)} DLLs)")
+    print(f"PASS: {archive} ({archive.stat().st_size // 1024} KiB, {len(dlls)} DLLs, FSR 4 tiers {' '.join(tiers)})")
     return 0
 
 

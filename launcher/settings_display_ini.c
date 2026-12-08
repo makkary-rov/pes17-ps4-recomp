@@ -5,23 +5,6 @@
 #include <string.h>
 #include "settings_ini.h"
 
-/* The game's FSR preset numbers (pes_settings.h Preset: NativeAA 0, Quality 1, Balanced 2,
- * Performance 3, UltraPerformance 4) for the window's FSR modes (PesFsrPreset: 0 Ultra Performance
- * .. 3 Quality). */
-static int GamePreset(int fsr_preset) {
-    static const int kPreset[4] = {4, 3, 2, 1};
-    return kPreset[fsr_preset >= 0 && fsr_preset <= 3 ? fsr_preset : PES_FSR_QUALITY];
-}
-
-static int FsrPreset(int game_preset) {
-    switch (game_preset) {
-    case 4: return PES_FSR_ULTRA_PERFORMANCE;
-    case 3: return PES_FSR_PERFORMANCE;
-    case 2: return PES_FSR_BALANCED;
-    default: return PES_FSR_QUALITY; /* 1 Quality, and native AA, which the window has no mode for */
-    }
-}
-
 static const char *QualityName(int quality) {
     static const char *kNames[3] = {"low", "medium", "high"};
     return kNames[quality >= 0 && quality <= 2 ? quality : PES_QUALITY_HIGH];
@@ -31,17 +14,7 @@ int PesIniSaveDisplay(const char *path, PesDisplaySettings s) {
     s = PesDisplayClamp(s);
     const int fallback = PesResolutionIndex(1920, 1080);
 
-    /* An upscaler the window does not offer stays while FSR is on, so OK does not undo the choice. */
-    char current_upscaler[32] = "";
-    const int has_upscaler = PesIniLoadValue(path, "upscaler", current_upscaler, sizeof(current_upscaler));
-    const char *upscaler = "off";
-    if (s.fsr_enabled) {
-        const int offered = !has_upscaler || current_upscaler[0] == '\0' || !strcmp(current_upscaler, "off") ||
-                            !strcmp(current_upscaler, "fsr3");
-        upscaler = offered ? "fsr3" : current_upscaler;
-    }
-
-    /* A size outside the fixed list stays while the list shows its fallback (it was set in the menu). */
+    /* A size outside the list (32:9, set in the in-game menu) stays while the list shows its fallback (it was set in the menu). */
     char current_res[32] = "";
     int width = 0, height = 0;
     const int keep_res = PesIniLoadValue(path, "output_res", current_res, sizeof(current_res)) &&
@@ -68,8 +41,10 @@ int PesIniSaveDisplay(const char *path, PesDisplaySettings s) {
      * motion_blur for when the effect takes a strength. */
     keys[n] = "effect_motion_blur"; snprintf(values[n], 32, "%d", s.motion_blur != 0 ? 1 : 0); vals[n] = values[n]; ++n;
     keys[n] = "motion_blur"; snprintf(values[n], 32, "%d", s.motion_blur); vals[n] = values[n]; ++n;
-    keys[n] = "upscaler"; snprintf(values[n], 32, "%s", upscaler); vals[n] = values[n]; ++n;
-    keys[n] = "preset"; snprintf(values[n], 32, "%d", GamePreset(s.fsr_preset)); vals[n] = values[n]; ++n;
+    keys[n] = "upscaler"; snprintf(values[n], 32, "%s", PesUpscalerName(s.upscaler)); vals[n] = values[n]; ++n;
+    keys[n] = "preset"; snprintf(values[n], 32, "%d", s.preset); vals[n] = values[n]; ++n;
+    /* Frame generation runs on top of an upscaler; with the upscaler off it is saved off. */
+    keys[n] = "frame_gen"; snprintf(values[n], 32, "%d", s.frame_gen && s.upscaler != PES_UPSCALER_OFF ? 1 : 0); vals[n] = values[n]; ++n;
 
     return PesIniSaveValues(path, keys, vals, n);
 }
@@ -111,7 +86,14 @@ int PesIniLoadDisplay(const char *path, PesDisplaySettings *s) {
     } else if (PesIniLoadValue(path, "effect_motion_blur", v, sizeof(v))) {
         s->motion_blur = atoi(v) != 0 ? 100 : 0;
     }
-    if (PesIniLoadValue(path, "upscaler", v, sizeof(v))) s->fsr_enabled = v[0] != '\0' && strcmp(v, "off") != 0;
-    if (PesIniLoadValue(path, "preset", v, sizeof(v))) s->fsr_preset = FsrPreset(atoi(v));
+    if (PesIniLoadValue(path, "upscaler", v, sizeof(v))) {
+        const int index = PesUpscalerIndex(v);
+        if (index >= 0) s->upscaler = index;
+    }
+    if (PesIniLoadValue(path, "preset", v, sizeof(v))) {
+        const int preset = atoi(v);
+        if (preset >= PES_PRESET_NATIVE_AA && preset < PES_PRESET_COUNT) s->preset = preset;
+    }
+    if (PesIniLoadValue(path, "frame_gen", v, sizeof(v))) s->frame_gen = atoi(v) != 0;
     return 1;
 }

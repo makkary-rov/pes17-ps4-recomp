@@ -6,10 +6,8 @@
 
 #include "settings_model.h"
 
-/* Writes the Display tab's settings to the file, keeping every other line. Two values the window cannot
- * show are kept when they are already in the file: an upscaler other than FSR 3.1 (FSR 4, FSR 4.1.1,
- * TAA, DLSS, chosen in the in-game menu) while FSR is on, and an output size outside the fixed list
- * while the list shows its fallback. Returns 1 on success, 0 on failure. */
+/* Writes the Display tab's settings to the file, keeping every other line. An output size the window
+ * cannot show (32:9, chosen in the in-game menu) is kept while the list shows its fallback. Returns 1 on success, 0 on failure. */
 int PesIniSaveDisplay(const char *path, PesDisplaySettings s);
 
 /* Reads the Display tab's settings from the file into s. Keys the file does not have keep the values
