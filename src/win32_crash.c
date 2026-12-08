@@ -48,7 +48,8 @@ enum {
     PES_MINIDUMP_WITH_PROCESS_THREAD_DATA = 0x100,
     PES_MINIDUMP_WITH_THREAD_INFO = 0x1000,
 };
-static volatile LONG dumped;
+static volatile LONG dumped; /* 0 none, 1 being written, 2 written */
+static volatile DWORD dumping_thread;
 
 int crash_win_write_minidump(const char *path, EXCEPTION_POINTERS *exception) {
     HMODULE dbghelp = LoadLibraryA("dbghelp.dll");
@@ -69,7 +70,19 @@ int crash_win_write_minidump(const char *path, EXCEPTION_POINTERS *exception) {
 
 static void keep_minidump(EXCEPTION_POINTERS *exception) {
     const char *off = getenv("PES_NO_MINIDUMP");
-    if ((off && off[0] == '1') || InterlockedCompareExchange(&dumped, 1, 0) != 0) return;
+    if (off && off[0] == '1') return;
+    if (InterlockedCompareExchange(&dumped, 1, 0) != 0) {
+        /* pes: another thread is writing it. Returning let this thread end the process (a 3 s
+         * wait in report_exception) while the dump was still being written: 0-byte files. Wait
+         * for it, bounded (20 s: the writer may be blocked on a lock this thread holds), unless
+         * this is the dumping thread faulting again. */
+        for (int waited = 0; waited < 400 && dumped == 1 && dumping_thread != GetCurrentThreadId();
+             ++waited) {
+            Sleep(50);
+        }
+        return;
+    }
+    dumping_thread = GetCurrentThreadId();
     CreateDirectoryA("user", NULL);
     CreateDirectoryA("user\\crashes", NULL);
     SYSTEMTIME t;
@@ -83,6 +96,7 @@ static void keep_minidump(EXCEPTION_POINTERS *exception) {
         fprintf(stderr, "Crash: minidump not written (error %lu)\n", (unsigned long)GetLastError());
     }
     fflush(stderr);
+    InterlockedExchange(&dumped, 2);
 }
 
 static void report(DWORD pid, DWORD tid, EXCEPTION_POINTERS *e) {

@@ -114,14 +114,28 @@ void Swapchain::SetHDR(bool hdr) {
 
 bool Swapchain::AcquireNextImage() {
     vk::Device device = instance.GetDevice();
-    vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    ASSERT_MSG(!acquire_free.empty(), "No free swapchain acquire semaphore");
+    const vk::Semaphore semaphore = acquire_free.back();
+    vk::Result result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
+                                                   semaphore, VK_NULL_HANDLE, &image_index);
 
     switch (result) {
     case vk::Result::eSuccess:
-        break;
     case vk::Result::eSuboptimalKHR:
+        // pes: suboptimal is an acquired image (the semaphore will be signalled): present it,
+        // and recreate after. Acquiring again with the same semaphore broke the rule that it
+        // has no pending signal (VUID-vkAcquireNextImageKHR-semaphore-01779).
+        acquire_free.pop_back();
+        if (acquire_by_image[image_index]) {
+            acquire_free.push_back(acquire_by_image[image_index]);
+        }
+        acquire_by_image[image_index] = semaphore;
+        current_acquire = semaphore;
+        if (result == vk::Result::eSuboptimalKHR) {
+            needs_recreation = true; // Present() then reports it: recreated after this frame
+        }
+        return true; // acquired: this frame must be presented
+
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
     case vk::Result::eErrorUnknown:
@@ -298,12 +312,15 @@ void Swapchain::Destroy() {
     }
 
     image_acquired.clear();
+    acquire_free.clear();
+    acquire_by_image.clear();
+    current_acquire = vk::Semaphore{};
     present_ready.clear();
 }
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
-    image_acquired.resize(image_count);
+    image_acquired.resize(image_count + 1);
     present_ready.resize(image_count);
 
     for (vk::Semaphore& semaphore : image_acquired) {
@@ -324,6 +341,11 @@ void Swapchain::RefreshSemaphores() {
         SetObjectName(device, image_acquired[i], "Swapchain Semaphore: image_acquired {}", i);
         SetObjectName(device, present_ready[i], "Swapchain Semaphore: present_ready {}", i);
     }
+    SetObjectName(device, image_acquired[image_count], "Swapchain Semaphore: image_acquired {}",
+                  image_count);
+    acquire_free = image_acquired;
+    acquire_by_image.assign(image_count, vk::Semaphore{});
+    current_acquire = vk::Semaphore{};
 }
 
 void Swapchain::SetupImages() {

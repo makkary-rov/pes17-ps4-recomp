@@ -157,6 +157,13 @@ void Run() {
     std::map<std::vector<uint64_t>, uint64_t> stacks;
     std::map<DWORD, uint64_t> per_thread;
     uint64_t total = 0;
+    // PES_PROFILE_SERIES=1: also each 10 s window on its own (<out>.w<N>), to profile one scene
+    // (a cutscene) apart from the rest. Counted as it goes and cleared after each dump.
+    const bool series = std::getenv("PES_PROFILE_SERIES") != nullptr;
+    std::map<std::vector<uint64_t>, uint64_t> window_stacks;
+    std::map<DWORD, uint64_t> window_threads;
+    uint64_t window_total = 0;
+    unsigned window = 0;
     timeBeginPeriod(1);
     DWORD last_scan = 0, last_dump = GetTickCount();
     uint64_t pcs[kDepth];
@@ -173,12 +180,27 @@ void Run() {
             if (n == 0) continue;
             std::vector<uint64_t> key(pcs, pcs + n);
             key.insert(key.begin(), uint64_t(t.id)); // first: the thread
+            if (series) {
+                ++window_stacks[key];
+                ++window_threads[t.id];
+                ++window_total;
+            }
             ++stacks[key];
             ++per_thread[t.id];
             ++total;
         }
         if (now - last_dump > 10000) {
             Dump(out.c_str(), stacks, targets, per_thread, total);
+            if (series) {
+                Dump((out + ".w" + std::to_string(window)).c_str(), window_stacks, targets, window_threads,
+                     window_total);
+                // In the log between the frame stats it covers.
+                std::printf("Profiler: window %u written (%s.w%u)\n", window, out.c_str(), window);
+                ++window;
+                window_stacks.clear();
+                window_threads.clear();
+                window_total = 0;
+            }
             last_dump = now;
         }
         Sleep(1);

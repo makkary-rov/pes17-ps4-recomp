@@ -1462,6 +1462,7 @@ void TextureCache::GarbageCollectImages() {
         }();
         if (instance.IsIntegrated() || forced_budget) {
             const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
+            PesStats::gc_budget_bytes.store(budget, std::memory_order_relaxed);
             if (budget != 0) {
                 trigger_gc_memory = budget / 10 * 7;
                 pressure_gc_memory = budget / 100 * 85;
@@ -1486,17 +1487,35 @@ void TextureCache::GarbageCollectImages() {
     }
     if (!instance.IsIntegrated() && !fixed_budget && second != gc_budget_second) {
         gc_budget_second = second;
-        const u64 budget = instance.GetDeviceMemoryBudgetNow();
+        u64 budget = instance.GetDeviceMemoryBudgetNow();
+        // pes: the budget shrinks while the window is in the background or another app takes
+        // VRAM; following it all the way down evicted the whole scene while alt-tabbed and
+        // re-uploaded it on return. Not below half of the first budget seen.
+        static u64 first_budget = 0;
+        if (first_budget == 0) first_budget = budget;
+        budget = std::max(budget, first_budget / 2);
         // Do not repeatedly evict textures to meet an obsolete startup budget.
-        pressure_gc_memory = budget == 0 ? gc_base_pressure : std::max<u64>(1, std::min<u64>(gc_base_pressure, budget / 100 * 85));
-        critical_gc_memory = std::max(gc_base_critical,
-            budget / 10 * 9 + (budget % 10) * 9 / 10);
+        // pes: follow the driver's live budget (VK_EXT_memory_budget, which accounts for other
+        // processes): pressure at 80% of it, critical at 90%. The startup marks assume 8 GB or
+        // more: on a 4 GB card pressure sat at 1.5 GB (~40%), and the collector evicted 150-430
+        // images every 5 s of play with VRAM to spare. PES_GC_STARTUP_MARKS=1: the old marks.
+        static const bool startup_marks = std::getenv("PES_GC_STARTUP_MARKS") != nullptr;
+        if (budget == 0 || startup_marks) {
+            pressure_gc_memory = budget == 0 ? gc_base_pressure : std::max<u64>(1, std::min<u64>(gc_base_pressure, budget / 100 * 85));
+            critical_gc_memory = std::max(gc_base_critical,
+                budget / 10 * 9 + (budget % 10) * 9 / 10);
+        } else {
+            pressure_gc_memory = budget / 100 * 80;
+            critical_gc_memory = budget / 100 * 90;
+        }
+        PesStats::gc_budget_bytes.store(budget, std::memory_order_relaxed);
     }
     if (PesToggle::Disabled(PesToggle::TextureCollector)) {
         return;
     }
 
-    if (total_used_memory < trigger_gc_memory) {
+    // pes: the trigger is set at startup; a smaller live budget can put the pressure mark under it.
+    if (total_used_memory < std::min(trigger_gc_memory, pressure_gc_memory)) {
         return;
     }
     static const u64 idle_seconds = [] {
@@ -1615,11 +1634,13 @@ void TextureCache::GarbageCollectImages() {
     if (pressured || gc_downloads != 0) {
         const auto now = std::chrono::steady_clock::now();
         if (now - gc_report_time >= std::chrono::seconds(5)) {
-            std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu): "
+            std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu, "
+                        "driver budget %llu): "
                         "%llu images evicted, %llu written back since the last report\n",
                         (unsigned long long)(total_used_memory >> 20),
                         (unsigned long long)(pressure_gc_memory >> 20),
                         (unsigned long long)(critical_gc_memory >> 20),
+                        (unsigned long long)(PesStats::gc_budget_bytes.load() >> 20),
                         (unsigned long long)gc_evictions, (unsigned long long)gc_downloads);
             gc_report_time = now;
             gc_evictions = gc_downloads = 0;

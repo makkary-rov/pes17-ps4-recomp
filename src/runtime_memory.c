@@ -486,7 +486,8 @@ static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, in
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
     write_unlock();
     flush_hooks();
-    if (!result && pes_trace_enabled(PES_TRACE_KERNEL)) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x\n", *out, size, prot);
+    /* pes: successes printed as "failed (error 0)" whenever tracing was off (~1,700 lines a run). */
+    if (!result) { if (pes_trace_enabled(PES_TRACE_KERNEL)) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x\n", *out, size, prot); }
     else printf("Runtime: mapping direct memory %#" PRIx64 ", size=%" PRIu64 " failed (error %#x)\n", (uint64_t)physical, size, (unsigned)result);
     return result;
 }
@@ -790,6 +791,10 @@ static void *toggle_watcher(void *path) {
         FILE *f=fopen(path,"r");
         unsigned long long value=0, experiment=0;
         if (f) { if (fscanf(f,"%llu %llu",&value,&experiment)<1) value=0; fclose(f); }
+        if (experiment!=__atomic_load_n(&runtime_experiment_bits,__ATOMIC_RELAXED)) {
+            printf("Runtime: experiment bits=%llu%c",experiment,10);
+            fflush(stdout);
+        }
         __atomic_store_n(&runtime_experiment_bits,(uint64_t)experiment,__ATOMIC_RELEASE);
         if (value!=last) {
             __atomic_store_n(&runtime_disabled_optimizations,(uint64_t)value,__ATOMIC_RELEASE);

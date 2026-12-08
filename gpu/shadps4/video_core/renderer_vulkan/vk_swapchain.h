@@ -80,7 +80,7 @@ public:
     }
 
     [[nodiscard]] vk::Semaphore GetImageAcquiredSemaphore() const {
-        return image_acquired[frame_index];
+        return current_acquire;
     }
 
     [[nodiscard]] vk::Semaphore GetPresentReadySemaphore() const {
@@ -129,7 +129,14 @@ private:
     vk::CompositeAlphaFlagBitsKHR composite_alpha;
     std::vector<vk::Image> images;
     std::vector<vk::ImageView> images_view;
+    /// pes: acquire semaphores, one more than images. The one used to acquire an image is
+    /// kept with it until that image is acquired again: then its previous present (and the
+    /// submission waiting on the semaphore) has completed, and the semaphore is reused. Indexing
+    /// them by frames instead reused one while a submission still waited on it.
     std::vector<vk::Semaphore> image_acquired;
+    std::vector<vk::Semaphore> acquire_free;
+    std::vector<vk::Semaphore> acquire_by_image;
+    vk::Semaphore current_acquire{};
     std::vector<vk::Semaphore> present_ready;
     u32 width = 0;
     u32 height = 0;
