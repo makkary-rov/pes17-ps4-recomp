@@ -148,6 +148,14 @@ public:
     void RecordFrameGen(vk::CommandBuffer cmdbuf, vk::Image display);
     /// The guest display buffer can be interpolated (format and size match the captured frame).
     [[nodiscard]] bool FrameGenDisplayOk(vk::Format format, u32 width, u32 height) const;
+    /// pes: frame generation at the display (PES_FRAMEGEN=1): prepares this game frame (depth,
+    /// motion, the hudless image) and records the interpolation of the previous and this frame
+    /// from the finished display buffer. True when FrameGenOutput() holds a frame to present
+    /// before this one (in ShaderReadOnlyOptimal once the recorded commands ran).
+    bool FrameGenAtDisplay(VideoCore::Image& display);
+    [[nodiscard]] vk::Image FrameGenOutput() const {
+        return vk::Image(fg_generated);
+    }
     /// PES_PRESENT_DUMP_TRIGGER: whether this presented frame is to be saved (consumes the trigger).
     bool PresentDumpDue();
     /// Saves `image` (General layout, 4 bytes a pixel) as present_<w>x<h> in PES_DUMP_DIR.
@@ -371,7 +379,20 @@ private:
     u64 fg_next_id = 1, fg_id = 0, fg_generated_count = 0;
     bool fg_reset = false;
     bool fg_had_frame = false; ///< a previous game frame went through Prepare (else: reset)
+    VideoCore::ImageId fg_hud_target{}; ///< last frame's LDR scene target (ldr_target at frame end)
+    u64 fg_display_count = 0;
+    bool fg_inverted = false; ///< the context was created for reversed Z
     float fg_ms = 16.6f, fg_near = 0.1f, fg_far = 3000.0f, fg_fov = 1.0f;
+    /// pes: inputs armed for the current upscaler resources (not before a preset change).
+    bool FgRunMatchesResources() const;
+    /// pes: pauses frame generation while real frames run late (FrameGenGuardAllows).
+    bool FrameGenGuardAllows();
+    std::chrono::steady_clock::time_point fg_guard_last{}, fg_guard_resume{}, fg_guard_since{};
+    double fg_guard_sum_ms = 0.0, fg_guard_target_ms = 0.0;
+    u32 fg_guard_frames = 0;
+    u64 fg_guard_display_seen = 0; ///< fg_display_count at the last guard check
+    int fg_guard_backoff_s = 5;
+    bool fg_guard_paused = false;
 };
 
 } // namespace Vulkan

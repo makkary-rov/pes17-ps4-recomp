@@ -919,6 +919,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         update_limit();
         const bool flip_slot = limiter.Due(now);
         const u32 interval = present_interval();
+        // pes: the frame generation guard compares real frames with this.
+        PesStats::target_frame_us.store(vblank_hz ? u32(1000000ull * interval / vblank_hz) : 16667u,
+                                        std::memory_order_relaxed);
         if (flip_slot && vblank_status.count % interval == 0) {
             const auto request = receive_request();
             if (request) limiter.Presented(now);

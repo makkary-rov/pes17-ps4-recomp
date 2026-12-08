@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <deque>
 
 #include <condition_variable>
@@ -38,6 +40,8 @@ struct Frame {
     u64 ready_tick;
     bool is_hdr{false};
     u8 id{};
+    /// pes: frame generation: the interpolated frame to present before this one, or null.
+    Frame* generated{};
 
 };
 
@@ -132,6 +136,11 @@ private:
     VideoCore::TextureCache& texture_cache;
     vk::UniqueCommandPool command_pool;
     std::vector<Frame> present_frames;
+    // pes: frame generation pacing (Present).
+    std::chrono::steady_clock::time_point last_game_present{};
+    float game_frame_ms = 16.67f;
+    u64 generated_presents = 0;
+    std::atomic<u64> fg_cpu_ns{0}, fg_wait_ns{0}, frame_wait_ns{0}, prepared_frames{0};
     std::queue<Frame*> free_queue;
     Frame* last_submit_frame;
     std::mutex free_mutex;

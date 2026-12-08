@@ -11,6 +11,7 @@
 ; sharpen=1  ; upscaler sharpening
 ; sharpness=0.30  ; sharpening strength
 ; jitter=1  ; camera jitter for the upscaler
+; frame_gen=0  ; FSR 3.1 frame generation (opt-in, needs an upscaler): pauses itself while real frames run late
 ; reactive=0  ; reactive mask
 ; object_motion=1  ; object motion vectors
 ; reactive_scale=1.00  ; reactive mask scale

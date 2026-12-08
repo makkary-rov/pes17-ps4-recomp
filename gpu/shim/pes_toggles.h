@@ -201,6 +201,9 @@ inline std::atomic<std::uint64_t> vk_image_bytes{0};
 inline std::atomic<std::uint64_t> residency_alloc_bytes{0}, residency_unused_bytes{0};
 /// The texture cache collector: the usage it compares, the mark it starts at, images it freed.
 inline std::atomic<std::uint64_t> gc_used_bytes{0}, gc_trigger_bytes{0}, gc_freed_images{0}, gc_budget_bytes{0};
+/// The game's current frame interval in microseconds (16667 in gameplay at 60 FPS, 33333 in
+/// cutscenes at 30), set by the video out loop from the flip rate and the FPS settings.
+inline std::atomic<std::uint32_t> target_frame_us{16667};
 /// Seconds of a steady clock, updated at every guest submission (cheap ages for caches).
 inline std::atomic<std::uint32_t> coarse_second{0};
 /// VRAM blocks moved back in place when idle, unbound with the memory the game unmapped, and

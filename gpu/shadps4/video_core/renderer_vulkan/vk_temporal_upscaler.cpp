@@ -282,7 +282,8 @@ bool TemporalUpscaler::EnsureFrameGen(u32 w, u32 h, u32 ow, u32 oh) {
     if (fg_failed) {
         return false;
     }
-    if (fg_context && fg_render_w == w && fg_render_h == h && fg_width == ow && fg_height == oh) {
+    if (fg_context && fg_render_w == w && fg_render_h == h && fg_width == ow && fg_height == oh &&
+        fg_inverted == camera_motion.Reversed()) {
         return true;
     }
     scheduler.Finish(); // the old context and images may be in flight
@@ -308,6 +309,12 @@ bool TemporalUpscaler::EnsureFrameGen(u32 w, u32 h, u32 ow, u32 oh) {
     create_info.displaySize = {ow, oh};
     create_info.interpolationSourceFormat = VK_FORMAT_R8G8B8A8_UNORM;
     create_info.outputFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    // pes: PES draws reversed Z; without the flag the interpolation takes near for far when it
+    // decides what is in front (smearing and ghosting around moving players).
+    fg_inverted = camera_motion.Reversed();
+    if (fg_inverted) {
+        create_info.flags |= FFX_VK_PORTABLE_CONTEXT_DEPTH_INVERTED;
+    }
     if (const u64 issues = ffxVkPortableValidateFrameGenerationCreateInfo(&create_info)) {
         PrintIssues("frame generation create info", issues);
         fg_failed = true;
@@ -324,6 +331,8 @@ bool TemporalUpscaler::EnsureFrameGen(u32 w, u32 h, u32 ow, u32 oh) {
     const auto make = [&](VideoCore::UniqueImage& image, vk::ImageUsageFlags usage) {
         image = VideoCore::UniqueImage(device, allocator);
         image.Create(vk::ImageCreateInfo{
+            // The presenter samples the generated frame as sRGB, like the display buffer.
+            .flags = vk::ImageCreateFlagBits::eMutableFormat,
             .imageType = vk::ImageType::e2D,
             .format = vk::Format::eR8G8B8A8Unorm,
             .extent = {ow, oh, 1},
@@ -335,12 +344,13 @@ bool TemporalUpscaler::EnsureFrameGen(u32 w, u32 h, u32 ow, u32 oh) {
             .initialLayout = vk::ImageLayout::eUndefined,
         });
     };
+    // Interpolation sources must also be transfer sources (validFrameGenerationSource).
     make(fg_hudless, vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                         vk::ImageUsageFlagBits::eTransferDst);
+                         vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc);
     make(fg_generated, vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
                            vk::ImageUsageFlagBits::eTransferSrc);
     make(fg_current, vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                         vk::ImageUsageFlagBits::eTransferDst);
+                         vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc);
     fg_render_w = w;
     fg_render_h = h;
     fg_width = ow;
@@ -359,7 +369,7 @@ void TemporalUpscaler::RecordFrameGenPrepare(vk::Image source_image) {
     const bool reset = fg_run.reset || !fg_had_frame;
     fg_had_frame = true;
     constexpr auto kColorUsage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                                 vk::ImageUsageFlagBits::eTransferDst;
+                                 vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc;
     FfxVkPortableFrameGenerationPrepareInfo info{};
     info.structSize = sizeof(info);
     info.depth = Describe(depth, depth_format, w, h, depth_usage, vk::ImageAspectFlagBits::eDepth,
@@ -442,8 +452,9 @@ void TemporalUpscaler::RecordFrameGenPrepare(vk::Image source_image) {
         barrier(ui, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
                 vk::AccessFlagBits2::eTransferRead, vk::ImageLayout::eGeneral, all, rw);
         info.commandBuffer = cmdbuf;
-        if (ffxVkPortableFrameGenerationContextPrepare(ctx, &info, &source) != FFX_VK_PORTABLE_OK) {
-            std::printf("FrameGen: prepare failed\n");
+        if (const auto r = ffxVkPortableFrameGenerationContextPrepare(ctx, &info, &source);
+            r != FFX_VK_PORTABLE_OK) {
+            std::printf("FrameGen: prepare failed (%d)\n", int(r));
             fg_failed = true;
         }
     });
@@ -466,6 +477,9 @@ void TemporalUpscaler::FrameGenCapture() {
         return;
     }
     fg_run.valid = false; // once per game frame
+    if (!FgRunMatchesResources()) {
+        return;
+    }
     auto& ldr = texture_cache.GetImage(ldr_target);
     if (ldr.info.pixel_format != vk::Format::eR8G8B8A8Unorm || ldr.info.size.width != 1920 ||
         ldr.info.size.height != 1080) {
@@ -486,9 +500,175 @@ void TemporalUpscaler::FrameGenCapture() {
     RecordFrameGenPrepare(ldr.GetImage());
 }
 
+bool TemporalUpscaler::FgRunMatchesResources() const {
+    // The motion image (and the FSR context) are sized for (width, height); inputs armed at
+    // another size belong to the resources before a preset change.
+    return fg_run.w == width && fg_run.h == height && fg_run.depth;
+}
+
+// pes: frame generation adds GPU time (~3.5 ms at 1080p on an RTX 3050 Ti laptop). The game
+// advances once per real frame, so when the real frames run late it runs slower (slow motion);
+// a laptop GPU that clocks down when hot gets there mid-match. Measured once per game frame:
+// when the real frames of the last second average more than PES_FRAMEGEN_LATE percent (5) over
+// the game's own interval (60 FPS, 30 in cutscenes), frame generation pauses, for 5 s at first
+// and twice as long after each failed retry (up to 60 s); 30 s on time resets that.
+bool TemporalUpscaler::FrameGenGuardAllows() {
+    static const double late = [] {
+        const char* env = std::getenv("PES_FRAMEGEN_LATE");
+        return 1.0 + (env ? std::clamp(std::atof(env), 0.0, 100.0) : 5.0) / 100.0;
+    }();
+    const auto now = std::chrono::steady_clock::now();
+    const double target_ms = PesStats::target_frame_us.load(std::memory_order_relaxed) / 1000.0;
+    if (now < fg_guard_resume) {
+        fg_guard_last = {};
+        return false;
+    }
+    if (fg_guard_paused) {
+        fg_guard_paused = false;
+        fg_had_frame = false; // the frames before the pause are no interpolation source
+        fg_guard_since = now;
+        std::printf("FrameGen: guard: on again (retry after %d s)\n", fg_guard_backoff_s);
+        std::fflush(stdout);
+    }
+    // Only frames after one that generated count: menus and loading screens (no upscale, no
+    // frame generation) run late without it and must not pause it.
+    const bool generating = fg_display_count != fg_guard_display_seen;
+    fg_guard_display_seen = fg_display_count;
+    if (!generating) {
+        fg_guard_last = {};
+        return true;
+    }
+    if (fg_guard_last.time_since_epoch().count() != 0) {
+        const double ms = std::chrono::duration<double, std::milli>(now - fg_guard_last).count();
+        if (target_ms != fg_guard_target_ms) {
+            // Gameplay <-> cutscene: a new interval, a new window.
+            fg_guard_target_ms = target_ms;
+            fg_guard_sum_ms = 0.0;
+            fg_guard_frames = 0;
+        } else {
+            // A loading hitch counts as two frames late, not as seconds.
+            fg_guard_sum_ms += std::min(ms, 2.0 * target_ms);
+            ++fg_guard_frames;
+        }
+    }
+    fg_guard_last = now;
+    const u32 window = std::max(1u, u32(1000.0 / std::max(target_ms, 1.0))); // ~1 s of frames
+    if (fg_guard_frames < window) {
+        return true;
+    }
+    const double average = fg_guard_sum_ms / fg_guard_frames;
+    fg_guard_sum_ms = 0.0;
+    fg_guard_frames = 0;
+    if (average > target_ms * late) {
+        fg_guard_paused = true;
+        fg_guard_resume = now + std::chrono::seconds(fg_guard_backoff_s);
+        std::printf("FrameGen: guard: real frames late (%.2f ms, game %.2f ms): off for %d s\n",
+                    average, target_ms, fg_guard_backoff_s);
+        std::fflush(stdout);
+        fg_guard_backoff_s = std::min(fg_guard_backoff_s * 2, 60);
+        fg_guard_last = {};
+        return false;
+    }
+    if (fg_guard_backoff_s > 5 && now - fg_guard_since > std::chrono::seconds(30)) {
+        fg_guard_backoff_s = 5;
+    }
+    return true;
+}
+
 bool TemporalUpscaler::FrameGenDisplayOk(vk::Format format, u32 width, u32 height) const {
     return fg_context && width == fg_width && height == fg_height &&
            (format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb);
+}
+
+bool TemporalUpscaler::FrameGenAtDisplay(VideoCore::Image& display) {
+    // Experiment 64 (second number in PES_TOGGLE_FILE): no frame generation work at all, for A/B.
+    if (!PesSettings::Get().frame_gen || fg_failed || PesToggle::Experiment(64)) {
+        fg_guard_last = {};
+        return false;
+    }
+    if (!FrameGenGuardAllows()) {
+        return false;
+    }
+    const auto& size = display.info.size;
+    const auto format = display.info.pixel_format;
+    if (size.width != 1920 || size.height != 1080 ||
+        (format != vk::Format::eR8G8B8A8Unorm && format != vk::Format::eR8G8B8A8Srgb)) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            std::printf("FrameGen: display buffer %ux%u fmt %d cannot be interpolated\n",
+                        size.width, size.height, int(format));
+            std::fflush(stdout);
+        }
+        return false;
+    }
+    // Prepared already by the UI trigger (FrameGenCapture), or prepare now: the scene of this
+    // game frame was upscaled (Run armed fg_run) and its depth and motion are still current.
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->Mark(0xF5A2'0000ull, [] { return std::string{"frame generation"}; });
+    }
+    bool prepared = fg_frame_ready.exchange(false);
+    if (!prepared && fg_run.valid) {
+        fg_run.valid = false;
+        if (!FgRunMatchesResources()) {
+            return false;
+        }
+        if (!EnsureFrameGen(fg_run.w, fg_run.h, 1920, 1080)) {
+            return false;
+        }
+        // The finished display buffer (scene + UI): it looked clearly better than the game's
+        // last LDR target, which is not the final picture. Experiment 16 (second number in
+        // PES_TOGGLE_FILE): that LDR target instead, for A/B.
+        VideoCore::Image* hud = &display;
+        if (fg_hud_target && PesToggle::Experiment(16)) {
+            auto& ldr = texture_cache.GetImage(fg_hud_target);
+            if (&ldr != &display && ldr.info.size.width == 1920 && ldr.info.size.height == 1080 &&
+                ldr.info.pixel_format == vk::Format::eR8G8B8A8Unorm) {
+                hud = &ldr;
+            }
+        }
+        if (fg_display_count == 0) {
+            std::printf("FrameGen: at display: hudless from %s (display %#llx, ldr %#llx)\n",
+                        hud == &display ? "the display buffer" : "the LDR scene target",
+                        (unsigned long long)display.info.guest_address,
+                        fg_hud_target ? (unsigned long long)texture_cache.GetImage(fg_hud_target)
+                                            .info.guest_address : 0ull);
+            std::fflush(stdout);
+        }
+        runtime.Transit(hud, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                        vk::AccessFlagBits2::eTransferRead);
+        if (!fg_run.reduced && camera_motion.Depth()) {
+            runtime.Transit(&texture_cache.GetImage(camera_motion.Depth()), vk::ImageLayout::eGeneral,
+                            vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+        }
+        runtime.FlushBarriers();
+        RecordFrameGenPrepare(hud->GetImage());
+        prepared = fg_frame_ready.exchange(false);
+    }
+    if (!prepared || fg_failed) {
+        return false;
+    }
+    runtime.Transit(&display, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead);
+    runtime.FlushBarriers();
+    ++fg_display_count;
+    const bool show = !fg_reset; // a reset frame has nothing to interpolate from
+    scheduler.Record([this, source = display.GetImage(), show](vk::CommandBuffer cmdbuf) {
+        RecordFrameGen(cmdbuf, source);
+        if (!show) return;
+        const vk::ImageMemoryBarrier2 to_read{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .image = vk::Image(fg_generated),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+    });
+    return show && !fg_failed;
 }
 
 bool TemporalUpscaler::FrameGenFrameReady() {
@@ -533,7 +713,8 @@ void TemporalUpscaler::RecordFrameGen(vk::CommandBuffer cmdbuf, vk::Image displa
     barrier(generated, vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
             vk::ImageLayout::eGeneral, all, rw);
 
-    constexpr auto kColorUsage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled;
+    constexpr auto kColorUsage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                                 vk::ImageUsageFlagBits::eTransferSrc;
     FfxVkPortableFrameGenerationDispatchInfo info{};
     info.structSize = sizeof(info);
     info.commandBuffer = cmdbuf;
@@ -548,6 +729,7 @@ void TemporalUpscaler::RecordFrameGen(vk::CommandBuffer cmdbuf, vk::Image displa
                            kColorUsage | vk::ImageUsageFlagBits::eTransferSrc,
                            vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
     info.displaySize = {fg_width, fg_height};
+    info.interpolationRect = {0, 0, fg_width, fg_height}; // the whole frame (must not be empty)
     info.frameTimeMilliseconds = fg_ms;
     info.cameraNear = fg_near;
     info.cameraFar = fg_far;
@@ -558,14 +740,28 @@ void TemporalUpscaler::RecordFrameGen(vk::CommandBuffer cmdbuf, vk::Image displa
     info.transferFunction = FFX_VK_PORTABLE_TRANSFER_FUNCTION_SRGB;
     info.reset = fg_reset ? VK_TRUE : VK_FALSE;
     info.frameId = fg_id;
-    if (ffxVkPortableFrameGenerationContextRecordDispatch(fg_context, &info) != FFX_VK_PORTABLE_OK) {
-        std::printf("FrameGen: dispatch failed (frame generation is off this session)\n");
+    {
+        FfxVkPortableFrameGenerationCreateInfo create_info{};
+        create_info.structSize = sizeof(create_info);
+        create_info.maxRenderSize = {fg_render_w, fg_render_h};
+        create_info.displaySize = {fg_width, fg_height};
+        create_info.interpolationSourceFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        create_info.outputFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        if (const u64 issues = ffxVkPortableValidateFrameGenerationDispatchInfo(&create_info, &info)) {
+            PrintIssues("frame generation dispatch", issues);
+            fg_failed = true;
+            return;
+        }
+    }
+    if (const auto r = ffxVkPortableFrameGenerationContextRecordDispatch(fg_context, &info);
+        r != FFX_VK_PORTABLE_OK) {
+        std::printf("FrameGen: dispatch failed (%d; frame generation is off this session)\n", int(r));
         fg_failed = true;
         return;
     }
     ++fgs_dispatch;
     if (++fg_generated_count % 600 == 1 || fg_generated_count <= 3) {
-        std::printf("FrameGen: %llu generated frames recorded (not presented yet)\n",
+        std::printf("FrameGen: %llu generated frames recorded\n",
                     static_cast<unsigned long long>(fg_generated_count));
         std::fflush(stdout);
     }
@@ -739,6 +935,13 @@ bool TemporalUpscaler::OnFrameStart() {
     reset_stats.missed += !changed && !dispatched_last_frame ? 1 : 0;
     if (changed || !dispatched_last_frame) reset = true;
     if (changed) jitter_index = 0;
+    if (changed) {
+        // pes: frame generation must not prepare with the inputs armed before a preset or output
+        // change: their depth image and size are gone (a driver crash in Prepare, switching from
+        // Quality to Balanced). The next prepared frame restarts the interpolation history.
+        fg_run.valid = false;
+        fg_had_frame = false;
+    }
     const bool resolved_last_frame = dispatched_last_frame;
     applied_preset = preset;
     applied_output = output;
@@ -752,6 +955,7 @@ bool TemporalUpscaler::OnFrameStart() {
     ui_phase = false;
     ui_read_barrier = false;
     done_this_frame = false;
+    fg_hud_target = ldr_target; // frame generation reads it at the flip (FrameGenAtDisplay)
     ldr_target = {};
     scene_color = {};
     snapshot_taken = false;

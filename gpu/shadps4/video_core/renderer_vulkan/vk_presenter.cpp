@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/debug.h"
+#include "pes_settings.h"
+#include "pes_toggles.h"
+#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -24,6 +27,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <csetjmp>
 #include <cstring>
@@ -137,6 +141,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     // next frame be copied while earlier ones are still being presented (PrepareFrame waited
     // ~23% of the draw recording thread for a free one). PES_PRESENT_FRAMES sets the count.
     u32 num_images = swapchain.GetImageCount() + 2;
+    // pes: frame generation takes a second frame for each game frame.
+    if (PesSettings::Get().frame_gen) num_images += 2;
     if (const char* env = std::getenv("PES_PRESENT_FRAMES")) {
         const long n = std::strtol(env, nullptr, 10);
         if (n >= 2 && n <= 8) num_images = u32(n);
@@ -340,7 +346,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         texture_cache.UpdateImage(image_id);
     }
 
+    const auto wait_start = std::chrono::steady_clock::now();
     Frame* frame = GetRenderFrame();
+    frame_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - wait_start).count();
+    ++prepared_frames;
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -362,6 +372,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     vk::ImageView image_view{};
     vk::Extent2D image_size{};
+    bool generated_ok = false;
     if (upscaled) {
         const auto device = instance.GetDevice();
         image_view = Check(device.createImageView({
@@ -391,17 +402,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         auto& image = texture_cache.GetImage(image_id);
         image_view = *image.FindView(view_info).image_view;
         image_size = vk::Extent2D{image.info.size.width, image.info.size.height};
-        // pes: frame generation (F1): the game's UI is complete in its display buffer now.
-        if (auto& upscaler = rasterizer->GetUpscaler(); upscaler.FrameGenFrameReady()) {
-            if (upscaler.FrameGenDisplayOk(image.info.pixel_format, image_size.width, image_size.height)) {
-                runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
-                                vk::AccessFlagBits2::eTransferRead);
-                runtime.FlushBarriers();
-                draw_scheduler.Record([&upscaler, source = image.GetImage()](vk::CommandBuffer cmdbuf) {
-                    upscaler.RecordFrameGen(cmdbuf, source);
-                });
-            }
-        }
+        // pes: frame generation: the game's UI is complete in its display buffer now; the
+        // frame between the previous and this one is presented first (Present).
+        const auto t0 = std::chrono::steady_clock::now();
+        generated_ok = rasterizer->GetUpscaler().FrameGenAtDisplay(image);
+        fg_cpu_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - t0).count();
         // pes: PES_PRESENT_DUMP_TRIGGER for the game's own display buffer too.
         if (auto& upscaler = rasterizer->GetUpscaler(); upscaler.PresentDumpDue()) {
             runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
@@ -427,6 +433,50 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     const bool crumbs = Breadcrumbs::Enabled();
     const u32 fsr_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter FSR"}) : 0;
     const u32 pp_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter post process"}) : 0;
+    // pes: frame generation: the interpolated frame goes through the same passes into a frame
+    // of its own, recorded first (in command order it is the earlier picture).
+    Frame* generated = nullptr;
+    if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(&draw_scheduler)) {
+        profiler->Mark(0xF5A3'0000ull, [] { return std::string{"presenter passes"}; });
+    }
+    if (generated_ok) {
+        const auto t0 = std::chrono::steady_clock::now();
+        generated = GetRenderFrame();
+        fg_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+        const auto device = instance.GetDevice();
+        const vk::ImageView generated_view = Check(device.createImageView({
+            .image = rasterizer->GetUpscaler().FrameGenOutput(),
+            .viewType = vk::ImageViewType::e2D,
+            .format = view_info.format,
+            .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
+                           vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eOne},
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        draw_scheduler.DeferOperation([device, generated_view] { device.destroyImageView(generated_view); });
+        draw_scheduler.Record([this, generated, generated_view, image_size, frame_subresources,
+                               fsr = fsr_settings, pp = pp_settings](vk::CommandBuffer cmdbuf) {
+            std::scoped_lock lock{passes_mutex};
+            const auto pre_barrier = vk::ImageMemoryBarrier2{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .image = generated->image,
+                .subresourceRange{frame_subresources},
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1,
+                .pImageMemoryBarriers = &pre_barrier,
+            });
+            const vk::ImageView input = fsr_pass.Render(cmdbuf, generated_view, image_size,
+                                                        {generated->width, generated->height}, fsr,
+                                                        generated->is_hdr);
+            pp_pass.Render(cmdbuf, input, image_size, *generated, pp);
+        });
+    }
     draw_scheduler.Record([this, frame, image_view, image_size, frame_subresources, stream,
                            fsr_crumb, pp_crumb, fsr = fsr_settings,
                            pp = pp_settings](vk::CommandBuffer cmdbuf) {
@@ -466,6 +516,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     PesStats::frame_number.fetch_add(1, std::memory_order_relaxed); // pes: game frames shown
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
+    frame->generated = generated;
+    if (generated) {
+        generated->ready_semaphore = frame->ready_semaphore;
+        generated->ready_tick = frame->ready_tick;
+        generated->generated = nullptr;
+    }
     SubmitInfo info{};
     draw_scheduler.Flush(info);
     PesTimeline::Note(PesTimeline::PipeTask, 5, frame->ready_tick);
@@ -567,6 +623,40 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
 }
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
+    // pes: frame generation: the interpolated frame now, this game frame half a game frame
+    // later. The game still flips once per frame (its speed is unchanged); the display gets
+    // twice as many pictures. The half interval follows the measured game frame time.
+    if (Frame* generated = std::exchange(frame->generated, nullptr)) {
+        const auto start = std::chrono::steady_clock::now();
+        if (last_game_present.time_since_epoch().count() != 0) {
+            const float ms = std::chrono::duration<float, std::milli>(start - last_game_present).count();
+            if (ms > 4.0f && ms < 70.0f) game_frame_ms += (ms - game_frame_ms) * 0.1f;
+        }
+        last_game_present = start;
+        // Experiment 32 (second number in PES_TOGGLE_FILE): drop the generated frame, for A/B.
+        if (PesToggle::Experiment(32)) {
+            std::scoped_lock fl{free_mutex};
+            free_queue.push(generated);
+            free_cv.notify_one();
+            goto present_game_frame;
+        }
+        Present(generated, false, false);
+        if (++generated_presents % 600 == 1) {
+            const u64 n = std::max<u64>(prepared_frames.exchange(0), 1);
+            std::printf("FrameGen: %llu generated frames presented (game frame %.2f ms); per game "
+                        "frame on the GPU thread: frame generation %.2f ms, waiting for a free "
+                        "frame %.2f ms (generated %.2f ms)%c",
+                        static_cast<unsigned long long>(generated_presents), game_frame_ms,
+                        fg_cpu_ns.exchange(0) / 1e6 / n, frame_wait_ns.exchange(0) / 1e6 / n,
+                        fg_wait_ns.exchange(0) / 1e6 / n, 10);
+            std::fflush(stdout);
+        }
+        const auto due = start + std::chrono::microseconds(s64(game_frame_ms * 500.0f));
+        std::this_thread::sleep_until(due);
+    } else if (is_game_frame && !is_reusing_frame) {
+        last_game_present = std::chrono::steady_clock::now();
+    }
+present_game_frame:
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {
