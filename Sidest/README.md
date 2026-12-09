@@ -10,9 +10,11 @@ other file the game reads can be replaced or added.
 
 > [!NOTE]
 > Status: first loader milestone. A file in `Sidest` that **replaces a file that already exists in a
-> game archive** is applied when the game opens that archive. Not applied yet: **adding a new file**
-> (a path the archives do not have) and `edit-data` (see its README). The log lists unapplied files at
-> exit. Design: [docs/sidest-design.md](../docs/sidest-design.md).
+> game archive** is applied when the game opens that archive. A **new file** (a path the archives do
+> not have) is added only from an `@<archive>` folder (rule 1). Not applied yet: `edit-data` (see its
+> README). The log lists unapplied files at
+> exit. Design: [docs/sidest-design.md](../docs/sidest-design.md). What is known about modding each
+> area (formats, what loads, converting from other PES versions): [docs/modding](../docs/modding/README.md).
 
 ## How a mod is laid out
 
@@ -32,9 +34,13 @@ Sidest\kits\MyKitPack\some\folder\file.ext   replaces some\folder\file.ext in th
 Rules:
 
 1. **The path below the mod folder equals the path inside the game's archives.** That is the whole
-   format. A file that exists in the game is replaced; a file that does not exist is added.
+   format. A file that exists in the game is replaced. A file that does not exist is skipped
+   unless it sits in a folder named after the archive to add it to, for example
+   `Sidest\kits\MyKitPack\@dt02_ps4.cpk\Asset\...` (a file there also replaces only in that archive).
 2. **Categories only organise.** The loader treats every `<category>\<ModName>\` tree the same and
-   merges them into one override set, so a file placed in the "wrong" category still works.
+   merges them into one override set, so a file placed in the "wrong" category still works. The
+   exception is `stadiums\`: each folder there is read as a stadium pack (see its README), and a
+   folder that is not one is not used.
 3. **`root\` is the catch-all.** Anything without a fitting category goes in `root\<ModName>\`.
 4. **Priority:** a Sidest file beats the same path in the game archives. When two mods provide the
    same path, the mod folder that sorts last (case-insensitive, by `<ModName>`) wins. An optional

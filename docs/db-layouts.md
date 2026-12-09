@@ -96,7 +96,8 @@ champions league and 14 for the second European cup down to 1 or 2 for a simple 
 
 `data_st_list.bin` is a count (29) followed by that many u32 stadium ids (1 to 50). Id 48 is in the list
 but has no row in `Stadium.bin` (the earlier 29 versus 28 gap). `Stadium3.bin` has the same layout with 18
-rows. Which asset set (`stNNN`) belongs to a stadium id is not decoded yet.
+rows. Stadium id N uses the asset set `stNNN` (three digits) [V]. The menu order tables
+(`StadiumOrder.bin` and relatives) are described in [modding/stadiums.md](modding/stadiums.md).
 
 ## Player.bin: 12,333 records of 192 bytes
 
