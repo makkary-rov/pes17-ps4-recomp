@@ -53,6 +53,9 @@ Licences
   python\\ is the embeddable Python from python.org, under the Python Software Foundation licence
   (python\\LICENSE.txt). It is used only for the one-time preparation of the game.
 
+Sidest
+  Sidest\\ is the mod folder. The zip holds only its layout and README files; mods are added by the player.
+
 Trademarks
   Pro Evolution Soccer, PES, PlayStation and related names, logos and marks belong to their owners
   and are named only to identify the game. This project is not affiliated with or endorsed by them.
@@ -156,6 +159,11 @@ def main():
     for doc in DOCS:
         shutil.copy2(ROOT / doc, stage / doc)
     shutil.copytree(ROOT / "LICENSES", stage / "LICENSES")
+    # Sidest ships as layout only: the README files. Local mods in the working tree are never copied.
+    for readme in sorted((ROOT / "Sidest").rglob("README.md")):
+        target = stage / "Sidest" / readme.relative_to(ROOT / "Sidest")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(readme, target)
     (stage / "NOTICE-RELEASE.txt").write_text(NOTICE, encoding="utf-8")
     add_python(args.python_embed, stage / "python")
     tiers = add_fsr4(ROOT / "fsr4_shaders", stage / "fsr4_shaders")

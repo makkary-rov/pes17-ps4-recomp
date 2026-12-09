@@ -10,6 +10,7 @@
 #include <cpuid.h>
 #include "runtime.h"
 #include "runtime_trace.h"
+#include "runtime_sidest.h"
 #include "gpu/pesgpu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
@@ -1013,6 +1014,30 @@ static int loader_path(char *out, size_t size) {
     return 0;
 #endif
 }
+/* Sidest (the mod folder, docs/sidest-design.md) sits next to the executable; PES_SIDEST_DIR overrides. */
+static void configure_sidest(void) {
+    char dir[4096];
+    const char *env = getenv("PES_SIDEST_DIR");
+    if (env && env[0]) snprintf(dir, sizeof(dir), "%s", env);
+    else {
+        char exe[4096];
+        if (loader_path(exe, sizeof(exe))) return;
+        char *slash = strrchr(exe, '/');
+#ifdef _WIN32
+        char *back = strrchr(exe, '\\');
+        if (!slash || (back && back > slash)) slash = back;
+#endif
+        if (!slash || (size_t)(slash - exe) + 1 + sizeof("Sidest") > sizeof(dir)) return;
+        snprintf(dir, sizeof(dir), "%.*s/Sidest", (int)(slash - exe), exe);
+    }
+    if (!sidest_enabled(getenv("PES_SIDEST"), getenv("PES_CONFIG"))) {
+        printf("Sidest: disabled (PES_SIDEST=0 or sidest=0 in the ini file); the game archives are used as they are\n");
+        return;
+    }
+    int n = sidest_configure(dir);
+    if (n > 0) printf("Sidest: %d override file(s) from %s\n", n, dir);
+    else if (n < 0) fprintf(stderr, "Sidest: out of memory scanning %s\n", dir);
+}
 static int default_user_dir(char *out, size_t size) {
     char exe[1024];
     if (loader_path(exe, sizeof(exe))) return -1;
@@ -1188,6 +1213,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         runtime_file_configure(app0, user_dir);
+        configure_sidest();
         char sfo[4096], id[16]="";
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))

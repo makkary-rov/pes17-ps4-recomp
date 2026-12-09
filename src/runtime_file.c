@@ -6,6 +6,7 @@
  * Paths containing ".." components are rejected rather than normalized. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_sidest.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,7 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
 typedef struct {
     int used, host;
     Listing *dir;
+    SidestView *view; /* a .cpk archive shown with files from the Sidest folder, or NULL */
     size_t position;
     int64_t file_pos;
     HostMutex file_lock;
@@ -251,11 +253,12 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     if (!host_fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
     }
+    SidestView *view=(!dir && host>=0 && (flags&3)==0) ? sidest_view_open(path,host) : NULL;
     host_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
-    if (fd<0) { host_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
-    files[fd]=(File){.used=1,.host=host,.dir=dir,.file_pos=0};
+    if (fd<0) { host_unlock(&lock); if (host>=0) close(host); free_listing(dir); sidest_view_free(view); return -EMFILE; }
+    files[fd]=(File){.used=1,.host=host,.dir=dir,.view=view,.file_pos=0};
     host_mutex_init(&files[fd].file_lock);
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
@@ -283,6 +286,7 @@ static int64_t do_close(int fd) {
     host_lock(&f->file_lock);
     if (f->host>=0) close(f->host);
     free_listing(f->dir);
+    sidest_view_free(f->view);
     host_unlock(&f->file_lock);
     *f=(File){0};
     host_unlock(&lock);
@@ -314,7 +318,7 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
 
     host_lock(&f->file_lock);
     int64_t pos = f->file_pos;
-    ssize_t n = pread(f->host, buffer, size, pos);
+    ssize_t n = f->view ? (ssize_t)sidest_view_pread(f->view, f->host, buffer, size, pos) : pread(f->host, buffer, size, pos);
     if (n > 0) f->file_pos += n;
     host_unlock(&f->file_lock);
 
@@ -340,7 +344,7 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     runtime_memory_note_write((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
 
-    ssize_t n = pread(f->host, buffer, size, offset);
+    ssize_t n = f->view ? (ssize_t)sidest_view_pread(f->view, f->host, buffer, size, offset) : pread(f->host, buffer, size, offset);
     if (n < 0) {
         printf("Runtime: pread(fd %d [%s], %llu @ %lld) failed, errno %d (thread '%s')\n",
                fd, f->path, (unsigned long long)size, (long long)offset, errno, runtime_thread_get_name());
@@ -405,7 +409,7 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
             host_unlock(&f->file_lock);
             return -errno;
         }
-        target = (int64_t)s.st_size + offset;
+        target = (f->view ? sidest_view_size(f->view) : (int64_t)s.st_size) + offset;
     }
     if (target < 0) {
         host_unlock(&f->file_lock);
@@ -434,6 +438,8 @@ static int64_t do_fstat(int fd,GuestStat *out) {
         return -errno;
     }
     convert_stat(&s,out);
+    File *vf=get(fd);
+    if (vf && vf->view) { out->size=sidest_view_size(vf->view); out->blocks=(out->size+511)/512; }
     if (file_trace()) printf("Runtime: fstat(fd %d) -> size=%llu (thread '%s')\n",
                              fd, (unsigned long long)s.st_size, runtime_thread_get_name());
     return 0;
@@ -447,7 +453,9 @@ static int64_t do_stat(const char *guest,GuestStat *out) {
         if (file_trace()) printf("Runtime: stat(%s [%s]) failed errno %d (thread '%s')\n", guest, path, errno, runtime_thread_get_name());
         return -errno;
     }
-    convert_stat(&s,out); return 0;
+    convert_stat(&s,out);
+    if (S_ISREG(s.st_mode)) { out->size=sidest_archive_size(path,(int64_t)s.st_size); out->blocks=(out->size+511)/512; }
+    return 0;
 }
 static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
     host_lock(&lock);
@@ -633,4 +641,5 @@ int runtime_file_translate(const char *guest,char *out,size_t size) { return tra
 void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing);
+    sidest_report();
 }

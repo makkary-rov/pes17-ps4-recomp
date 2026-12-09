@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/* Sidest: files under the Sidest folder take priority over files inside the game's .cpk archives.
+ * See docs/sidest-design.md (option A, virtual archive overlay).
+ *
+ * The game opens an archive and reads its table of contents and file data by byte offset. A
+ * SidestView presents one archive as a slightly different file: the table of contents is patched in
+ * place (same size) so that each overridden entry points at replacement bytes, and the replacement
+ * bytes are served from a virtual range appended after the real end of the archive. */
+#ifndef PES_RUNTIME_SIDEST_H
+#define PES_RUNTIME_SIDEST_H
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct SidestView SidestView;
+
+/* Scan <dir> (the Sidest folder). Returns the number of override files found, 0 when the folder is
+ * missing or empty, -1 on out-of-memory. Call once before the game starts; a later call replaces the
+ * previous scan. */
+int sidest_configure(const char *dir);
+/* Kill switch. env_value is getenv("PES_SIDEST") (NULL if unset): "0" turns Sidest off, "1" on, and
+ * overrides the ini file. Otherwise the ini file (may be NULL) decides through a line "sidest=0" or
+ * "sidest=1". Default: on. */
+int sidest_enabled(const char *env_value, const char *ini_path);
+/* Number of override files from the last scan. */
+size_t sidest_override_count(void);
+/* A view of the archive at host_path (already open read-only as host_fd), or NULL when the file is
+ * not a .cpk archive, none of the overrides targets it, or its table cannot be patched. */
+SidestView *sidest_view_open(const char *host_path, int host_fd);
+/* Size of the archive as the game sees it: the real size when no view applies. Opens the file itself. */
+int64_t sidest_archive_size(const char *host_path, int64_t real_size);
+int64_t sidest_view_size(const SidestView *view);
+/* Positional read in the view; returns bytes read or -errno. A read past the end returns 0. */
+int64_t sidest_view_pread(const SidestView *view, int host_fd, void *buffer, uint64_t size, int64_t offset);
+void sidest_view_free(SidestView *view);
+/* One summary line plus the first unmatched override paths, for runtime_file_report. */
+void sidest_report(void);
+#endif

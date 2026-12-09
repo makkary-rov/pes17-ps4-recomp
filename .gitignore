@@ -25,6 +25,11 @@ last_run.log
 
 game-data/
 
+# Sidest: local mods stay out of git; only the README files that document the layout are tracked
+Sidest/**/*
+!Sidest/**/
+!Sidest/**/README.md
+
 # FSR 4 model assets (tools/fetch_fsr4_assets.sh), not redistributed here
 fsr4_shaders/
 fsr4_411/

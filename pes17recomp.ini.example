@@ -4,6 +4,7 @@
 ; Every line below is commented out: it shows the code default. Remove the leading ';' to change a value.
 ; Format: key=value. Booleans are 0 or 1.
 
+; sidest=1  ; Sidest mod folder: 0 turns it off (PES_SIDEST=0 does the same), the game then reads only its own archives
 ; menu_language=en  ; en or ru, the settings menu language
 ; upscaler=fsr3  ; off, fsr3, fsr4, fsr411, taa, dlss
 ; preset=0  ; 0 native AA, 1 quality, 2 balanced, 3 performance, 4 ultra performance

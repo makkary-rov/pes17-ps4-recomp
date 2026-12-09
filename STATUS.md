@@ -12,8 +12,21 @@
 | M6 kickoff | provisional pass: no post-kickoff fault in any run, two full matches played; the formal 3-of-3 run criterion is still open |
 | M6.5a launcher and settings app | done, with three checks still needing the owner: starting a match from the launcher alone (the preparation chain itself is verified), a keyboard or pad rebind taking effect in a match, and the settings window's look on a high-DPI screen |
 | M6.5b audio level | closed |
-| M6.5c FSR 4 and DLSS, graphics sliders | moved to after the first release; FSR 3.1 (on or off, four modes) is in the release |
-| M7 publish | in preparation: publish audit, history rewrite for the first commit, licence review, QA; a Windows release zip (with its own Python, nothing to install) is made by `scripts/make_release.py` |
+| M6.5c FSR 4 and DLSS, graphics sliders | upscalers done in 0.2: FSR 3.1, FSR 4 v07 (INT8), TAA, DLSS (player supplies the DLL), FSR 3.1 frame generation (opt-in) |
+| M7 publish | done: 0.1.0 and 0.2.0 (2026-12-09) published as Windows zips from the `release` branch (`scripts/make_release.py`) |
+
+## Open after 0.2
+
+1. Frame generation artefacts: patches of crowd seem to float on the FSR 3.1 Quality preset only (not Balanced). Suspected: depth or motion input that does not match at the 1280x720 render size. Needs a run on Quality with frame generation on.
+2. Crash dumps on graphics driver crashes are written but stay 0 bytes, so those crashes cannot be diagnosed from a report.
+3. Performance item 7 (spinlock): a small gain; gameplay already holds 60 FPS.
+4. Integrated GPU: run again after the driver update.
+5. FSR 4 profiling edits in the `gpu/third_party/fsr-vulkan` submodule are uncommitted: keep or discard.
+6. Frame generation pauses itself on GPUs that throttle under heat (the late-frame guard working, not a bug).
+
+Shelved by owner choice: the 4096x2048 texture uploaded every frame (1.4 to 2.2 ms of GPU time), and shader compile hitches (normal behaviour).
+
+Not included in any release by licence: NVIDIA's `nvngx_dlss.dll` (players add the latest 310.x) and the FSR 4.1.1 files. DLSS Frame Generation is not integrated (RTX 40/50, Streamline and Reflex).
 
 ## Deferred
 
