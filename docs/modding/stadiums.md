@@ -483,6 +483,27 @@ the hang:
 
 The tunnel then looked right in a match [V: user, 2026-12-13].
 
+**Bare ground before the boards, and staff without textures** (2026-12-13; fixed in the converter, both right in a match [V: user]):
+
+- *Pitch.* Later pitches use a shader this game lacks, so the pitch comes from this game. st001's was always used; it
+  reaches 54.7 m behind the goals and 36.2 m to one touchline, Stamford Bridge's 57.2 and 37.9 [V]. `pitch_donor` now
+  picks the stock pitch that fits best (table `PITCHES`); here st015, the same size. Its grass pattern is st015's.
+- *Staff, cameras, benches.* Later games' models take 149 textures from `bg/common/staff/...`, which lie in Football Life's
+  `dt30_g4.cpk`. This game keeps that folder in `common.cpk`, without these files, and Sidest cannot add to it.
+  `own_textures` copies them (30 MB) to the stadium's own folder and points the models there. Stadium now 104.8 MB.
+- Four textures of one prop (`demo/prop/mob_prop_kumade`, a rake) are in neither place.
+
+**Which packs convert** (2026-12-13, trial run of the whole converter on 13 packs and one of two in `common` [V]; only
+Stamford Bridge has been played):
+
+- Convert: Stamford Bridge (105 MB), Parc des Princes (138 MB, own walk-out table not handled, one shader pair unknown:
+  `fox3DDC_GGX`), Signal Iduna Park (180 MB after shrinking textures from 147 to 94 MB, no tunnel), Estadio Jose Alvalade.
+- Stop at texture format 12: Aspmyra, Etihad, Bernabeu. At format 14: Anfield, Giuseppe Meazza, San Siro.
+- Stop in the picture decoder ("not enough image data"): Molineux, Sanchez Pizjuan.
+- Stop in `own_textures`, because an ad board texture exists under the same name in the stadium and in `bg/common/ad`:
+  Tottenham (`Export48`), Wanda (`ad_cl_bsm`).
+- A shared texture whose name holds the stadium id (`st_blou2018_band_stNNN`) is not found after an id change.
+
 **Which scenes convert:** of the 2,776 scenes in Football Life 26's stadium packs 2,625 convert and 151 are refused, all for
 three older track sizes: type 5 with 440 bytes (119), type 0 with 40 (18) and type 0 with 60 (14) [V]. They are in
 Anfield, Giuseppe Meazza, San Siro, Signal Iduna Park, Wanda Metropolitano and the `common` folder. Converting does not

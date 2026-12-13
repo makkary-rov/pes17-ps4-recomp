@@ -67,6 +67,9 @@ if [[ -n $windows ]]; then
     # the .so link.
     link=(-Wl,--disable-dynamicbase,--disable-high-entropy-va -lwinmm -lws2_32 -lpsapi)
 fi
+# zlib (Sidest reads and writes the game's packed database tables); static on Windows, so no extra DLL.
+zlib=(-lz)
+[[ -n $windows ]] && zlib=(-l:libz.a)
 # Third-party decoders: compiled once, without this project's -Werror policy.
 atrac9=(third_party/LibAtrac9/C/src/*.c)
 if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/libatrac9.a -name '*.c') ]]; then
@@ -89,21 +92,25 @@ if [[ -n $windows && -f out/pes17recomp.exe &&
     echo "Up to date: $PWD/out/pes17recomp.exe"
 else
 # -flto=thin comes first: with it after the library list, the Windows driver fails with "unable to make temporary file".
-"$CC" -flto=thin "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc src/main.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" "${link[@]}" -o out/pes17recomp
+"$CC" -flto=thin "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc src/main.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" "${link[@]}" "${zlib[@]}" -o out/pes17recomp
 echo "Built $PWD/out/pes17recomp"
 fi
 if [[ ${1:-} == --test ]]; then
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c src/runtime_trace.c "${libraries[@]}" -o out/pad-test
     out/pad-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" ${windows:+-Wl,--disable-dynamicbase,--disable-high-entropy-va} -o out/runtime-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" ${windows:+-Wl,--disable-dynamicbase,--disable-high-entropy-va} "${zlib[@]}" -o out/runtime-test
     out/runtime-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c src/runtime_sidest.c ${windows:+-lws2_32} -o out/file-mods-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c src/runtime_sidest.c ${windows:+-lws2_32} "${zlib[@]}" -o out/file-mods-test
     out/file-mods-test
-    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror -Isrc tests/test_sidest.c ${windows:+-lws2_32} -o out/sidest-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror -Isrc tests/test_sidest.c ${windows:+-lws2_32} "${zlib[@]}" -o out/sidest-test
     out/sidest-test
-    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_files.c ${windows:+-lws2_32} -o out/sidest-files-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_files.c ${windows:+-lws2_32} "${zlib[@]}" -o out/sidest-files-test
     out/sidest-files-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_sema.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/sema-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_stadium.c ${windows:+-lws2_32} "${zlib[@]}" -o out/sidest-stadium-test
+    out/sidest-stadium-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_callwatch.c src/runtime_callwatch.c -o out/callwatch-test
+    out/callwatch-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_sema.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" "${zlib[@]}" -o out/sema-test
     out/sema-test
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_content.c src/runtime_content.c -o out/content-test
     out/content-test

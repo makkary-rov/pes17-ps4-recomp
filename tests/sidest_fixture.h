@@ -104,4 +104,32 @@ static void fx_build_archive(const char *cpk,int encrypted) {
     free(h.buf); free(t.buf);
     free(archive);
 }
+/* An archive with any entries: header at 0x10, TOC at 0x800, entry i at 0x1000 + i*0x800 (each under 0x800 bytes). */
+typedef struct { const char *dir, *file; const void *data; size_t size; } FxEntry;
+static inline void fx_build_entries(const char *cpk,const FxEntry *e,int n) {
+    const char *hcols[]={"TocOffset","ContentOffset","Files"}; int htypes[]={6,6,4};
+    Table h=table_new("CpkHeader",hcols,htypes,3,1,"",1);
+    put64(h.buf+h.rows_at,0x800); put64(h.buf+h.rows_at+8,0x1000); put32(h.buf+h.rows_at+16,(uint32_t)n);
+    char extra[2048]; size_t el=0, at_dir[32], at_file[32];
+    for (int i=0;i<n;++i) {
+        at_dir[i]=el; el+=(size_t)sprintf(extra+el,"%s",e[i].dir)+1;
+        at_file[i]=el; el+=(size_t)sprintf(extra+el,"%s",e[i].file)+1;
+    }
+    const char *tcols[]={"DirName","FileName","FileSize","ExtractSize","FileOffset"}; int ttypes[]={0xA,0xA,4,4,6};
+    Table t=table_new("CpkTocInfo",tcols,ttypes,5,n,extra,el);
+    size_t total=0x1000+(size_t)n*0x800;
+    unsigned char *archive=calloc(1,total);
+    assert(archive && t.len<0x800);
+    for (int i=0;i<n;++i) {
+        unsigned char *r=t.buf+t.rows_at+(size_t)i*t.rowlen;
+        assert(e[i].size<0x800);
+        put32(r,(uint32_t)(t.extra_at+at_dir[i])); put32(r+4,(uint32_t)(t.extra_at+at_file[i]));
+        put32(r+8,(uint32_t)e[i].size); put32(r+12,(uint32_t)e[i].size); put64(r+16,0x800+(uint64_t)i*0x800);
+        memcpy(archive+0x1000+(size_t)i*0x800,e[i].data,e[i].size);
+    }
+    memcpy(archive,"CPK ",4); put_le64(archive+8,h.len); memcpy(archive+16,h.buf,h.len);
+    memcpy(archive+0x800,"TOC ",4); put_le64(archive+0x808,t.len); memcpy(archive+0x810,t.buf,t.len);
+    write_file(cpk,archive,total);
+    free(h.buf); free(t.buf); free(archive);
+}
 #endif

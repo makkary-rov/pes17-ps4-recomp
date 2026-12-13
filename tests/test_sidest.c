@@ -21,7 +21,7 @@ int main(void) {
 
     /* --- scan rules --- */
     put_mod(side,"kits/PackA/data/a.bin","REPLACED-A-LONGER");
-    put_mod(side,"stadiums/PackB/data/A.BIN","B wins");
+    put_mod(side,"faces/PackB/data/A.BIN","B wins");
     put_mod(side,"kits/_off/data/b.bin","switched off");
     put_mod(side,"kits/.hidden/data/b.bin","hidden");
     put_mod(side,"edit-data/Edit1/data/b.bin","edit data is not an archive override");
@@ -53,7 +53,7 @@ int main(void) {
     assert(!memcmp(whole+0x1000,real+0x1000,0x1000));
 
     /* the patched table: a.bin points at the replacement, b.bin is unchanged */
-    Utf pt; assert(!utf_parse(&pt,whole+0x810,(size_t)v->toc_len));
+    Utf pt; assert(!utf_parse(&pt,whole+0x810,(size_t)v->mem[0].len));
     int cs=utf_find(&pt,"FileSize"), ce=utf_find(&pt,"ExtractSize"), co=utf_find(&pt,"FileOffset"), cf=utf_find(&pt,"FileName");
     uint64_t size,ext,off;
     for (uint32_t r=0;r<2;++r) {
@@ -72,11 +72,11 @@ int main(void) {
     sidest_view_free(v);
 
     /* --- load order: PackA listed last wins --- */
-    put_mod(side,"load-order.txt","# lowest first\nstadiums\\PackB\nkits/PackA\n");
+    put_mod(side,"load-order.txt","# lowest first\nfaces\\PackB\nkits/PackA\n");
     assert(sidest_configure(side)==2);
     v=sidest_view_open(cpk,fd); assert(v);
     assert(sidest_view_size(v)==0x2000+0x800 && sidest_view_pread(v,fd,piece,0x2800,0)==0x2800);
-    Utf pt2; assert(!utf_parse(&pt2,piece+0x810,(size_t)v->toc_len));
+    Utf pt2; assert(!utf_parse(&pt2,piece+0x810,(size_t)v->mem[0].len));
     assert(!utf_number(&pt2,utf_find(&pt2,"FileSize"),0,&size) && size==17);
     assert(!memcmp(piece+0x2000,"REPLACED-A-LONGER",17));
     sidest_view_free(v);
@@ -98,8 +98,8 @@ int main(void) {
     v=sidest_view_open(enc,efd); assert(v);
     unsigned char *ebuf=malloc(0x2800); assert(ebuf && sidest_view_pread(v,efd,ebuf,0x2800,0)==0x2800);
     assert(memcmp(ebuf+0x810,"@UTF",4)!=0); /* served obfuscated again */
-    fx_xor(ebuf+0x810,(size_t)v->toc_len);
-    Utf et; assert(!utf_parse(&et,ebuf+0x810,(size_t)v->toc_len));
+    fx_xor(ebuf+0x810,(size_t)v->mem[0].len);
+    Utf et; assert(!utf_parse(&et,ebuf+0x810,(size_t)v->mem[0].len));
     assert(!utf_number(&et,utf_find(&et,"FileSize"),0,&size) && size==17);
     assert(!memcmp(ebuf+0x2000,"REPLACED-A-LONGER",17));
     free(ebuf); sidest_view_free(v); close(efd);
@@ -116,6 +116,55 @@ int main(void) {
     assert(sidest_view_pread(plain_view,fd,got,8,0x2000)==8 && !memcmp(got,"UNSCOPED",8));
     assert(sidest_view_pread(enc_view,efd,got,14,0x2000)==14 && !memcmp(got,"SCOPED-TO-ENC",13));
     sidest_view_free(plain_view); sidest_view_free(enc_view); close(efd); close(fd);
+    fd=open(cpk,O_RDONLY|O_BINARY);
+
+    /* --- new entries: files in @<archive>/ that the archive does not hold are added to its table --- */
+    rm_tree(side); assert(!mkdir(side,0755));
+    put_mod(side,"faces/Pack/@test.cpk/data/c.bin","NEWC");
+    put_mod(side,"faces/Pack/@test.cpk/Asset/z.bin","ZED-FILE");
+    put_mod(side,"faces/Pack/@test.cpk/data/a.bin","A2");
+    put_mod(side,"faces/Pack/@enc.cpk/data/c.bin","ENCNEW");
+    put_mod(side,"faces/Pack/data/d.bin","unscoped and unknown: not added");
+    assert(sidest_configure(side)==5);
+    for (int encrypted=0;encrypted<2;++encrypted) {
+        const char *path=encrypted ? enc : cpk;
+        close(fd); fd=open(path,O_RDONLY|O_BINARY); assert(fd>=0);
+        v=sidest_view_open(path,fd); assert(v);
+        int64_t total=sidest_view_size(v);
+        unsigned char *img=malloc((size_t)total); assert(img);
+        assert(sidest_view_pread(v,fd,img,(uint64_t)total,0)==total);
+        unsigned char *copy=malloc((size_t)total); memcpy(copy,img,(size_t)total);
+        if (encrypted) {
+            uint64_t hl=0; for (int i=7;i>=0;--i) hl=hl<<8|copy[8+i];
+            fx_xor(copy+16,(size_t)hl);
+        }
+        uint64_t toc_at=be64(copy+63), content_at=be64(copy+71);
+        assert(be32(copy+79)==(encrypted ? 3u : 4u));      /* Files */
+        assert(content_at==0x800);                         /* entries stay relative to the old base */
+        assert(toc_at>=0x2000 && toc_at%0x800==0 && !memcmp(copy+toc_at,"TOC ",4));
+        uint64_t tl=0; for (int i=7;i>=0;--i) tl=tl<<8|copy[toc_at+8+(unsigned)i];
+        assert(toc_at+16+tl==(uint64_t)total);
+        if (encrypted) fx_xor(copy+toc_at+16,(size_t)tl);
+        unsigned char *tb=copy+toc_at+16;
+        assert(!memcmp(tb,"@UTF",4) && be32(tb+28)==(encrypted ? 3u : 4u) && be32(tb+4)==tl-8);
+        const unsigned char *rows=tb+8+be32(tb+8); const char *pool=(const char *)tb+8+be32(tb+12);
+        unsigned rowlen=be16(tb+26);
+        const char *want_dir[]={"Asset","data","data","data"}, *want_file[]={"z.bin","a.bin","b.bin","c.bin"};
+        if (encrypted) { want_dir[0]="data"; want_file[0]="a.bin"; want_dir[1]="data"; want_file[1]="b.bin"; want_dir[2]="data"; want_file[2]="c.bin"; }
+        unsigned nrows=be32(tb+28);
+        for (unsigned r=0;r<nrows;++r) {
+            const unsigned char *row=rows+r*rowlen;
+            assert(!strcmp(pool+be32(row),want_dir[r]) && !strcmp(pool+be32(row+4),want_file[r]));
+            uint64_t off=be64(row+16)+0x800, size=be32(row+8);
+            assert(off+size<=(uint64_t)total && be32(row+12)==size);
+            if (!strcmp(want_file[r],"z.bin")) assert(size==8 && !memcmp(img+off,"ZED-FILE",8));
+            if (!strcmp(want_file[r],"c.bin")) assert(size==(encrypted ? 6u : 4u) && !memcmp(img+off,encrypted ? "ENCNEW" : "NEWC",size));
+            if (!strcmp(want_file[r],"a.bin")) assert(size==(encrypted ? 10u : 2u) && !memcmp(img+off,encrypted ? "AAAAAAAAAA" : "A2",size));
+            if (!strcmp(want_file[r],"b.bin")) assert(size==5 && !memcmp(img+off,"ZZZZZ",5));
+        }
+        assert(sidest_archive_size(path,0x2000)==total);
+        free(img); free(copy); sidest_view_free(v);
+    }
     fd=open(cpk,O_RDONLY|O_BINARY);
 
     /* --- kill switch: the environment beats the ini file, the default is on --- */

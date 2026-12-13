@@ -11,6 +11,7 @@
 #include "runtime.h"
 #include "runtime_trace.h"
 #include "runtime_sidest.h"
+#include "runtime_callwatch.h"
 #include "gpu/pesgpu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
@@ -664,6 +665,82 @@ static void start_hw_watch(void) {
     if (!(hw_watch_file = getenv("PES_HW_WATCH"))) return;
     CloseHandle((HANDLE)_beginthreadex(NULL, 0, hw_watch_thread, NULL, 0, NULL));
 }
+/* PES_GUEST_CALLS (runtime_callwatch.h): an execute breakpoint per watched guest function in
+ * DR1..DR3 on every thread (DR0 stays with PES_HW_WATCH); threads are set again every 200 ms. Each
+ * hit prints one line with the chosen arguments. The game's code is never written. */
+static pes_callwatch call_watch[PES_CALLWATCH_MAX];
+static int call_watches;
+static volatile LONG call_lines;
+static int callwatch_read(uint64_t pointer, char *dst, size_t n) {
+    static const size_t tries[] = {159, 64, 16};
+    SIZE_T got = 0;
+    for (size_t i = 0; i < sizeof(tries) / sizeof(tries[0]) && !got; ++i) {
+        size_t want = tries[i] < n - 1 ? tries[i] : n - 1;
+        if (!ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)pointer, dst, want, &got)) got = 0;
+    }
+    if (!got) return 0;
+    dst[got] = 0;
+    for (char *c = dst; *c; ++c) if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7e) *c = '?';
+    return 1;
+}
+static void call_watch_hit(CONTEXT *c, int slot) {
+    if (InterlockedIncrement(&call_lines) > 20000) return;
+    const uint64_t args[PES_CALLWATCH_ARGS] = {c->Rdi, c->Rsi, c->Rdx, c->Rcx, c->R8, c->R9};
+    uint64_t caller = 0;
+    SIZE_T got = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)c->Rsp, &caller, sizeof(caller), &got) && got == sizeof(caller) &&
+        caller - (uintptr_t)image < image_size) caller -= (uintptr_t)image;
+    char line[512];
+    pes_callwatch_format(line, sizeof(line), &call_watch[slot], args, caller, callwatch_read);
+    fprintf(stderr, "%s (thread %lu)\n", line, GetCurrentThreadId());
+    fflush(stderr);
+}
+static unsigned __stdcall call_watch_thread(void *unused) {
+    (void)unused;
+    while (!image || !image_size) Sleep(50);
+    for (;;) {
+        DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 entry = {.dwSize = sizeof(entry)};
+        for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == self) continue;
+            HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, entry.th32ThreadID);
+            if (!thread) continue;
+            if (SuspendThread(thread) != (DWORD)-1) {
+                CONTEXT c = {.ContextFlags = CONTEXT_DEBUG_REGISTERS};
+                if (GetThreadContext(thread, &c)) {
+                    DWORD64 *dr[PES_CALLWATCH_MAX] = {&c.Dr1, &c.Dr2, &c.Dr3};
+                    DWORD64 dr7 = c.Dr7 & ~(DWORD64)0xfff000fc; /* DR1..DR3: enable bits and RW/LEN 00 (execute) */
+                    for (int i = 0; i < call_watches; ++i) {
+                        *dr[i] = (DWORD64)(uintptr_t)(image + call_watch[i].address);
+                        dr7 |= (DWORD64)1 << (2 + 2 * i);
+                    }
+                    if (dr7 != c.Dr7 || c.Dr1 != (DWORD64)(uintptr_t)(image + call_watch[0].address)) {
+                        c.Dr7 = dr7;
+                        SetThreadContext(thread, &c);
+                    }
+                }
+                ResumeThread(thread);
+            }
+            CloseHandle(thread);
+        }
+        CloseHandle(snapshot);
+        Sleep(200);
+    }
+    return 0;
+}
+static void start_call_watch(void) {
+    const char *spec = getenv("PES_GUEST_CALLS");
+    if (!spec) return;
+    call_watches = pes_callwatch_parse(spec, call_watch, PES_CALLWATCH_MAX);
+    if (call_watches < 0) {
+        fprintf(stderr, "PES_GUEST_CALLS: cannot read \"%s\" (address[:args],..., at most %d)\n", spec, PES_CALLWATCH_MAX);
+        call_watches = 0;
+        return;
+    }
+    for (int i = 0; i < call_watches; ++i) fprintf(stderr, "Guest call watch: 0x%llx (%s)\n", (unsigned long long)call_watch[i].address, call_watch[i].args);
+    CloseHandle((HANDLE)_beginthreadex(NULL, 0, call_watch_thread, NULL, 0, NULL));
+}
 static int fatal(DWORD code) {
     switch (code) {
     case EXCEPTION_ACCESS_VIOLATION: case EXCEPTION_ILLEGAL_INSTRUCTION: case EXCEPTION_PRIV_INSTRUCTION:
@@ -676,6 +753,14 @@ static int fatal(DWORD code) {
 }
 static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS *e) {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && call_watches && (e->ContextRecord->Dr6 & 0xe)) {
+        CONTEXT *c = e->ContextRecord;
+        for (int i = 0; i < call_watches; ++i)
+            if ((c->Dr6 & (2u << i)) && c->Rip == (DWORD64)(uintptr_t)(image + call_watch[i].address)) call_watch_hit(c, i);
+        c->Dr6 = 0;
+        c->EFlags |= 0x10000; /* RF: run the instruction the execute breakpoint stopped at */
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && hw_watch_file && (e->ContextRecord->Dr6 & 1)) {
         /* A thread may still hold the previous address (or a cleared watch) until the watch
          * thread updates it: report only hits on the current address. */
@@ -978,6 +1063,7 @@ int main(int argc, char **argv) {
     SetUnhandledExceptionFilter(unhandled_filter);
     { const char *d = getenv("PES_THREAD_DUMP"); if (d && d[0] == '1') start_dump_thread(); } /* verify_M5 -DumpAt */
     start_hw_watch();
+    start_call_watch();
     main_argc = argc; main_argv = argv;
     HANDLE thread = (HANDLE)_beginthreadex(NULL, 64u << 20, loader_thread, NULL, 0, NULL);
     if (!thread) fail("cannot start the loader thread");
