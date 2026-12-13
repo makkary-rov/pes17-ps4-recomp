@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fl_kits import Archive, _mip_entry, bc3_encode, ftex_info  # noqa: E402
-from fl_scene import StockScenes, scene_older, separate_files, settings_for
+from fl_scene import StockScenes, bundle_read, bundle_write, scene_older, scene_read, scene_write, separate_files, settings_for
 
 TEXTURE_LIMIT = 1024
 
@@ -288,7 +288,7 @@ def fit_budget(textures, budget, log=print):
 # and six ad board sets in stNNN/ad/#Win. Football Life has light_stNNN_af/ar (pointing at
 # common/lut colour tables this game lacks) and keeps the ad boards in Asset/model/bg/common/ad.
 # The missing parts are taken from the game's own st001 with 'st001' replaced by the tag (same
-# length, so no offsets move). The pitch is always taken from st001: a PES 2021 pitch (pitch_alp,
+# length, so no offsets move). The pitch is always this game's (see PITCH_DONOR): a PES 2021 pitch (pitch_alp,
 # pitch_detail, grass_slopetable) leaves the pitch object empty and the match load crashes in the
 # pitch effects setup (FUN_02d5eb90, guest 0x1d5ecfb), as the PES 2021 -> 2019 recipe also says.
 DONOR = 'st001'
@@ -546,6 +546,153 @@ def own_textures(other, textures, tag, stock, find, log=print):
 
 
 FILL = ('light', 'ad', '')        # taken from the donor when the pack has none ('' = the main folder's stNNN_df/dr/nf/nr)
+# A pitch is drawn with a grass material later games no longer have, so material, pictures and lines
+# come from this stadium (one grass mesh, only the field's own lines) and the grass gets the pack's shape.
+PITCH_DONOR = 'st015'
+# Every grass mesh of this game and of the packs looked at places its pictures by this rule, in metres.
+PITCH_UV = (0.00715, 0.01267)
+GRASS = re.compile(r'pes3DDF_(Pitch20|Turf)')
+GRASS_STEP = 5.0                  # longest triangle side in metres; this game's grass is a fine grid
+
+
+def fmdl_grass(m):
+    """The triangles [(x, y, z) * 3] of a pitch model's grass meshes, and the numbers of those meshes."""
+    b, meshes, out = fmdl_blocks(m), [], []
+    n0, n1 = struct.unpack_from('<2I', m, 0x20)
+    start1 = struct.unpack_from('<I', m, 0x30)[0]
+    rows = {k: start1 + o for k, o, _ in struct.iter_unpack('<3I', m[0x40 + 8 * n0:0x40 + 8 * n0 + 12 * n1])}
+    buffers = [struct.unpack_from('<4I', m, b[14][1] + 16 * i) for i in range(b[14][0])]
+    indices = rows[2] + next(off for kind, _, off, _ in buffers if kind == 1)
+    for i in range(b[3][0]):
+        e = b[3][1] + 0x30 * i
+        shader, = struct.unpack_from('<H', m, b[4][1] + 16 * struct.unpack_from('<H', m, e + 4)[0] + 4)
+        name, = struct.unpack_from('<H', m, b[8][1] + 4 * shader + 2)
+        size, at = struct.unpack_from('<HI', m, b[12][1] + 8 * name + 2)
+        if not GRASS.match(m[rows[3] + at:rows[3] + at + size].decode('latin1')):
+            continue
+        meshes.append(i)
+        stream = b[10][1] + 8 * struct.unpack_from('<H', m, b[9][1] + 8 * i + 4)[0]
+        buffer, _, stride, _, off = struct.unpack_from('<4BI', m, stream)
+        at, (first, count) = rows[2] + buffers[buffer][2] + off, struct.unpack_from('<2I', m, e + 16)
+        points = [struct.unpack_from('<3f', m, at + stride * k) for k in struct.unpack_from(f'<{count}H', m, indices + 2 * first)]
+        out += [tuple(points[k:k + 3]) for k in range(0, count - 2, 3) if len(set(points[k:k + 3])) == 3]
+    return out, meshes
+
+
+def split_triangles(tris, longest):
+    """The same surface in triangles with no side over `longest`. Whether a side is cut depends on that
+    side alone, so neighbours stay joined."""
+    out = []
+    while tris:
+        rest = []
+        for t in tris:
+            mid = [tuple((u + v) / 2 for u, v in zip(*sorted((t[i], t[(i + 1) % 3]))))
+                   if math.dist(t[i], t[(i + 1) % 3]) > longest else None for i in range(3)]
+            cuts = [i for i in range(3) if mid[i]]
+            if not cuts:
+                out.append(t)
+            elif len(cuts) == 3:
+                a, b, c = mid
+                rest += [(t[0], a, c), (a, t[1], b), (c, b, t[2]), (a, b, c)]
+            else:
+                i = cuts[0] if len(cuts) == 1 or cuts[1] - cuts[0] == 1 else 2      # the (first) cut side
+                p, r, s = t[i], t[(i + 1) % 3], t[(i + 2) % 3]
+                a, b = mid[i], mid[(i + 1) % 3]
+                rest += [(p, a, s), (a, r, s)] if not b else [(a, r, b), (p, a, b), (p, b, s)]
+        tris = rest
+    return out
+
+
+def fmdl_pitch(m, tris):
+    """The game's pitch model `m` with its grass laid on `tris`; None for a model of another layout."""
+    b = fmdl_blocks(m)
+    n0, n1, start0, size0, start1, _ = struct.unpack_from('<6I', m, 0x20)
+    rows = {k: (start1 + o, n) for k, o, n in struct.iter_unpack('<3I', m[0x40 + 8 * n0:0x40 + 8 * n0 + 12 * n1])}
+    buffers = [struct.unpack_from('<4I', m, b[14][1] + 16 * i) for i in range(b[14][0])]
+    levels, = struct.unpack_from('<I', m, b[16][1])
+    if not tris or fmdl_grass(m)[1] != [0] or [x[0] for x in buffers] != [0, 0, 1] or b[17][0] != levels * b[3][0]:
+        return None
+    count, = struct.unpack_from('<H', m, b[3][1] + 10)
+    old, = struct.unpack_from('<I', m, b[3][1] + 0x30 + 16) if b[3][0] > 1 else (buffers[2][1] // 2,)
+    fmt, streams = struct.unpack_from('<2BxxH', m, b[9][1]), []
+    for i in range(fmt[0]):
+        streams.append(struct.unpack_from('<4BI', m, b[10][1] + 8 * (fmt[2] + i)))
+    stride = streams[1][2]
+    if [(x[0], x[4]) for x in streams] != [(0, 0), (1, 0), (1, 0)] or streams[0][2] != 12 or stride not in (24, 32):
+        return None
+
+    def up(t):
+        return (t[1][2] - t[0][2]) * (t[2][0] - t[0][0]) > (t[1][0] - t[0][0]) * (t[2][2] - t[0][2])
+    side = up(fmdl_grass(m)[0][0])                      # a triangle turned the other way is not drawn
+    tris = [t if up(t) == side else t[::-1] for t in tris]
+    points = {}
+    order = [points.setdefault(p, len(points)) for t in tris for p in t]
+    if len(points) > 0xffff:
+        return None
+    data, (at, size) = m[rows[2][0]:rows[2][0] + rows[2][1]], rows[2]
+    flat = data[buffers[1][2]:buffers[1][2] + 16]       # normal and tangent of this game's level grass
+    place = [struct.pack('<2f', .5 + PITCH_UV[0] * x, .5 + PITCH_UV[1] * z) for x, _, z in points]
+    new = [b''.join(struct.pack('<3f', *p) for p in points), b''.join(flat + uv * ((stride - 16) // 8) for uv in place),
+           struct.pack(f'<{len(order)}H', *order)]
+    cut = [12 * count, stride * count, 2 * old]
+    parts, moved = [], []
+    for (_, length, off, _), add, gone in zip(buffers, new, cut):
+        gone += -gone % 16 if off != buffers[2][2] else 0
+        add += bytes(-len(add) % 16)
+        parts.append(add + data[off + gone:off + length])
+        parts[-1] += bytes(-len(parts[-1]) % 16)
+        moved.append(len(add) - gone)
+    out = bytearray(m[:start1])
+    off = 0
+    for i, (part, (kind, _, _, last)) in enumerate(zip(parts, buffers)):
+        struct.pack_into('<4I', out, b[14][1] + 16 * i, kind, len(part), off, last)
+        off += len(part)
+    first_stream = {struct.unpack_from('<H', m, b[9][1] + 8 * i + 4)[0] for i in range(1, b[3][0])}
+    for i in range(min(first_stream, default=b[10][0]), b[10][0]):
+        e = b[10][1] + 8 * i
+        struct.pack_into('<I', out, e + 4, struct.unpack_from('<I', m, e + 4)[0] + moved[m[e]])
+    struct.pack_into('<H', out, b[3][1] + 10, len(points))
+    struct.pack_into('<2I', out, b[3][1] + 16, 0, len(order))
+    for i in range(1, b[3][0]):
+        e = b[3][1] + 0x30 * i + 16
+        struct.pack_into('<I', out, e, struct.unpack_from('<I', m, e)[0] + moved[2] // 2)
+    for i in range(levels):
+        struct.pack_into('<2I', out, b[17][1] + 8 * i, 0, len(order))
+    xs, zs = [p[0] for p in points], [p[2] for p in points]
+    box = struct.unpack_from('<8f', m, b[13][1])
+    struct.pack_into('<8f', out, b[13][1], max(xs + [52.95]), box[1], max(zs + [34.08]), box[3],
+                     min(xs + [-52.95]), min([box[5]] + [p[1] for p in points]), min(zs + [-34.08]), box[7])
+    body, tail = b''.join(parts), bytearray()
+    for i in range(n1):
+        e = 0x40 + 8 * n0 + 12 * i
+        kind, o, n = struct.unpack_from('<3I', m, e)
+        part = body if kind == 2 else m[start1 + o:start1 + o + n]
+        tail += bytes(-len(tail) % 16)
+        struct.pack_into('<3I', out, e, kind, len(tail), len(part))
+        tail += part
+    struct.pack_into('<I', out, 0x34, len(tail))
+    return bytes(out + tail)
+
+
+def pack_grass(other, tag):
+    """The shape of the pack's own pitch, as triangles (empty when it has none that can be read)."""
+    key = next((k for k in other if k.lower() == f'asset/model/bg/{tag}/pitch/#win/pitch_{tag}.fpk'), None)
+    return [t for n, d in (fpk_read(other[key]) if key else ()) if n.lower().endswith('.fmdl') and d[:4] == b'FMDL'
+            for t in fmdl_grass(d)[0]]
+
+
+def shape_pitch(other, tag, tris, log=print):
+    """Lay the game's grass in stNNN/pitch on the pack's shape, so that it neither ends short of the
+    ground around it nor lies over it (which flickers)."""
+    key = next(k for k in other if k.lower() == f'asset/model/bg/{tag}/pitch/#win/pitch_{tag}.fpk')
+    files = fpk_read(other[key])
+    new = [(n, fmdl_pitch(d, split_triangles(tris, GRASS_STEP)) if n.lower().endswith('.fmdl') else d) for n, d in files]
+    if any(d is None for _, d in new):
+        raise ValueError(f'{tag}: the pitch of {PITCH_DONOR} is laid out in an unknown way')
+    other[key] = fpk_write(other[key], new)
+    log(f'{tag}: pitch laid on the shape of the pack\'s own')
+
+
 REPLACE = ('pitch',)              # always taken from the donor
 CONDITION = re.compile(r'_(df|dr|nf|nr|acl|cl|el|normal|olc|sc)\.fpkd?$')
 
@@ -659,12 +806,46 @@ def fmdl_invisible(m):
     return bytes(out)
 
 
-def fill_missing_models(other, tag, log=print):
+def fox2_place_once(fox, models):
+    """The scene with each StadiumModelArray of one of `models` (path hashes) at its own place only, like
+    the game's own arrays of one, or None when nothing changes. The entities of the other places stay."""
+    _, _, count, str_off, o = struct.unpack_from('<5I', fox)
+    out, changed = bytearray(fox[:o]), False
+    for _ in range(count):
+        static, dynamic, at = struct.unpack_from('<HHI', fox, o + 0x24)
+        p, props = o + at, []
+        for _ in range(static + dynamic):
+            name, kind, _, _, off, size = struct.unpack_from('<QBBHHH', fox, p)
+            props.append((name, kind, off, fox[p:p + size]))
+            p += size
+        entity = fox[o:p]
+        if struct.unpack_from('<Q', fox, o + 0x1c)[0] == MODEL_ARRAY and any(
+                kind == FILE_PTR and struct.unpack_from('<Q', d, off)[0] in models for _, kind, off, d in props):
+            head, sizes = bytearray(fox[o:o + at]), [0, 0]
+            for i, (name, kind, off, d) in enumerate(props):
+                if name == LOCATORS and len(d) > 32:
+                    d = bytearray(d[:32])
+                    struct.pack_into('<H', d, 10, 0)
+                    struct.pack_into('<H', d, 14, 32)
+                    props[i], changed = (name, kind, off, d), True
+                sizes[i >= static] += len(d)
+            struct.pack_into('<2I', head, 0x2c, at + sizes[0], at + sum(sizes))
+            entity = head + b''.join(d for *_, d in props)
+        out += entity
+        o = p
+    if not changed:
+        return None
+    struct.pack_into('<I', out, 12, len(out))
+    return bytes(out) + fox[str_off:]
+
+
+def fill_missing_models(other, tag, log=print, root='asset/model/bg/{}/'):
     """Add an invisible model for each one a scene names but its package lacks. PES 2019 community
     packs share one st009 scene naming 12 models (back1 ... right2) and ship center1-3 only. A
     missing model crashes this game (guest 0x1d1d408), even for an entity the scene's list leaves
-    out; the game's own scenes always have all their models."""
-    for key in [k for k in other if k.lower().startswith(f'asset/model/bg/{tag}/') and k.lower().endswith('.fpkd')]:
+    out; the game's own scenes always have all their models. An invisible model still costs its draws, so
+    it is placed once: Parc des Princes names 23 that stand at 1438 places (10,000 draws, 3-5 fps)."""
+    for key in [k for k in other if k.lower().startswith(root.format(tag)) and k.lower().endswith('.fpkd')]:
         base, pkg = other[key].find(b'\xf2box'), other.get(key[:-1])
         if base < 0 or pkg is None:
             continue
@@ -680,6 +861,11 @@ def fill_missing_models(other, tag, log=print):
             raise ValueError(f'{key} names {len(gone)} models and its package has none')
         blank = fmdl_invisible(min(models, key=len))
         other[key[:-1]] = fpk_write(pkg, files + [(path, blank) for path in gone])
+        if other[key].startswith(b'foxfpk'):
+            hashes, scenes = {strcode(path.encode()) for path in gone}, fpk_read(other[key])
+            once = [(name, d.startswith(b'\xf2box') and fox2_place_once(d, hashes) or d) for name, d in scenes]
+            if once != scenes:
+                other[key] = fpk_write(other[key], once)
         log(f'{tag}: {key.rsplit("/", 1)[1]} names models its package lacks, added invisible ones: '
             f'{", ".join(g.rsplit("/", 1)[1] for g in gone)}')
 
@@ -687,10 +873,14 @@ def fill_missing_models(other, tag, log=print):
 # Scene classes newer than this game's: class -> (version here, properties it does not know).
 # PES 2019's StadiumModel is version 3; with it in the main scene no stand is drawn.
 STADIUM_MODEL = strcode(b'StadiumModel')
+# Version 1 in later games: one model at many places, in the surroundings of the aerial shot.
+MODEL_ARRAY = strcode(b'StadiumModelArray')
+LOCATORS = strcode(b'locators')     # its other places
 # Class -> (this game's class, its version, its instance size, the properties it does not have).
 # EnlightenStadiumModel is a StadiumModel with settings for the bounce light this game has no code for.
 OLDER_CLASSES = {
     STADIUM_MODEL: (STADIUM_MODEL, 2, 0x190, {strcode(b'demoGroup'), strcode(b'customBits')}),
+    MODEL_ARRAY: (MODEL_ARRAY, 0, 0x1a0, {strcode(b'demoGroup'), strcode(b'customBits')}),
     strcode(b'EnlightenStadiumModel'): (STADIUM_MODEL, 2, 0x190, {strcode(x) for x in (
         b'demoGroup', b'customBits', b'guid', b'enlightenQuality', b'enlightenModelType', b'outputPixelSize',
         b'clusterSize', b'simpMaxDistance', b'simpMaxInitialNormalDeviation', b'simpMaxGeneralNormalDeviation',
@@ -762,7 +952,7 @@ def fox2_older(fox):
         head, left = bytearray(head), left + 1
         new, version, instance, drop = OLDER_CLASSES.get(cls, (cls, None, 0, ()))
         if new != cls or (version is not None and struct.unpack_from('<H', head, 0x1a)[0] > version):
-            if new != cls:
+            if new != cls or cls == MODEL_ARRAY:
                 struct.pack_into('<H', head, 2, instance)
             struct.pack_into('<HQ', head, 0x1a, version, new)
             props = [p for p in props if p[1] not in drop]
@@ -946,6 +1136,7 @@ def fmdl_lod8(m):
 # the variant in both places. Pairs as the game's own stadium models have them, for the same
 # textures, parameters and vertex layout.
 SHADERS = {
+    'fox3DDF_Blin_LayerSRGBBl': ('fox_3ddf_layer', 'fox3DDF_Blin_LayerSRGBBl_LNM'),
     'fox3DDF_Blin': ('fox_3ddf_basic_nrmuv', 'fox3DDF_Blin'),
     'fox3DDF_Blin_LNM': ('fox_3ddf_basic_nrmuv', 'fox3DDF_Blin_LNM'),
     'fox3DDF_GGX': ('fox_3ddf_ggx_nrmuv', 'fox3DDF_GGX_LNM'),
@@ -972,8 +1163,11 @@ SHADERS = {
 # Variants only later games have -> this game's closest one. Each loses one effect (the fine second
 # normal map, the glow, the GGX highlight of a decal, a flag's waving, the glass's mask), not the material.
 LATER_VARIANTS = {
+    'fox3DDF_GGX_LayerSRGBBl': 'fox3DDF_Blin_LayerSRGBBl',
+    'pes3DDF_Pitch2020': 'fox3DDF_Blin',         # only the pitch in surroundings, see fmdl_far_pitch
     'fox3DDF_GGX_SubNorm': 'fox3DDF_GGX',
     'fox3DDF_GGX_Emissive': 'fox3DDF_GGX',
+    'fox3DDF_GGX_Emissive_UVScroll': 'fox3DDF_GGX',
     'fox3DDF_GGX_NrmUV_LR': 'fox3DDF_GGX',
     'pes3DDC_Adjust_GGX': 'pes3DDC_Adjust',
     'pes3DDC_Adjust_110_GGX': 'pes3DDC_Adjust_110',
@@ -984,10 +1178,114 @@ LATER_VARIANTS = {
     'pes3DFW_Glass2_NrmUV': 'pes3DFW_Glass_NrmUV',
 }
 
+# The variants this game's own stadiums and tunnels use, with the suffix _LNM or without it.
+OWN_VARIANTS = {v + lnm for lnm in ('', '_LNM') for v in '''
+    fox3DDC_Blin fox3DDF_Blin fox3DDF_Blin_NC fox3DDF_Blin_2MT fox3DDF_Blin_3MT fox3DDF_Blin_4MT fox3DDF_Blin_NrmUV
+    fox3DDF_EdgeTrans fox3DDF_GGX fox3DDF_GGX_NC fox3DDF_Blin_LayerMul fox3DDF_Blin_LayerSRGBBl fox3DDF_Blin_LayerBl_MaskUV
+    fox3DDF_Blin_LayerBl_SubNorm_MaskUV fox3DDF_MicroRoughness fox3DDF_Blin_SubNorm fox3DDF_TempolaryAlbedoView
+    fox3DDF_TempolaryView fox3DDF_Blin_Translucent fox3DDF_Blin_Translucent_NC fox3DFW_Constant fox3DFW_Constant_NDR
+    fox3DFW_ConstantSRGB fox3DFW_Glass fox3DFW_GlassColor_CommonRef fox3DFW_Glass_CommonRef fox3DFW_Lambert
+    pes3DDC_Adjust pes3DDC_Adjust_100 pes3DDC_Adjust_110 pes3DDC_Puddle pes3DDF_Blin_Reflect_NrmUV pes3DDF_Crowd_4MT
+    pes3DDF_Turf4 pes3DDF_Turf5 pes3DDF_WavingSurface pes3DFW_Constant_SRGB_Bill pes3DFW_ConstantSRGB_UvMatrix
+    pes3DFW_GlassColor pes3DFW_Glass pes3DFW_GlassColor_NrmUV pes3DFW_Glass_NrmUV tpp3DFW_Constant_Sky'''.split()}
+# The later games' lit materials with a picture that glows on top. This game has none; its screens,
+# windows and lamps are unlit materials that show one picture at a brightness.
+GLOW, GLOW_SCROLL = 'fox3DDF_GGX_Emissive', 'fox3DDF_GGX_Emissive_UVScroll'
+UNLIT = ('fox_3dfw_constant_srgb', 'fox3DFW_ConstantSRGB')
+
+
+def fmdl_glow(m):
+    """The glowing materials as this game's unlit one, showing the glowing picture at the same
+    brightness; None when there is none. A scrolling one whose glow is another picture than its
+    surface (the lamps of moving cars) stays for fmdl_shaders, which makes it an ordinary surface."""
+    n0, n1, start0, _, start1, size1 = struct.unpack_from('<6I', m, 0x20)
+    blocks, at_row = fmdl_blocks(m), 0x40 + 8 * n0
+    rows = {k: (o, n) for k, o, n in struct.iter_unpack('<3I', m[at_row:at_row + 12 * n1])}
+    if not {4, 6, 7, 8, 12} <= set(blocks) or not {0, 3} <= set(rows) or sum(rows[3]) != size1:
+        return None
+    text = bytearray(m[start1 + rows[3][0]:start1 + size1])
+    part = lambda b, size: bytearray(m[blocks[b][1]:blocks[b][1] + size * blocks[b][0]])
+    materials, links, pairs, records = part(4, 16), part(7, 4), part(8, 4), part(12, 8)
+
+    def name(i):
+        _, size, off = struct.unpack_from('<HHI', records, 8 * i)
+        return text[off:off + size].decode('latin1')
+
+    def index(s):
+        for i in range(len(records) // 8):
+            if name(i) == s:
+                return i
+        records.extend(struct.pack('<HHI', 3, len(s), len(text)))
+        text.extend(s.encode() + b'\0')
+        return len(records) // 8 - 1
+
+    picture = lambda i: m[blocks[6][1] + 4 * i:blocks[6][1] + 4 * i + 4]
+    white, done = rows[0][1] // 16, {}
+    for i in range(blocks[4][0]):
+        shader, textures, params, texture, param = struct.unpack_from('<HBBHH', materials, 16 * i + 4)
+        variant = name(struct.unpack_from('<H', pairs, 4 * shader + 2)[0])
+        if variant not in (GLOW, GLOW_SCROLL):
+            continue
+        link = lambda first, n: {name(a): v for a, v in struct.iter_unpack('<HH', links[4 * first:4 * (first + n)])}
+        shown, values = link(texture, textures), link(param, params)
+        glow, level = shown.get('EmissiveMap_Tex_LIN'), values.get('EmissiveIntensity')
+        if glow is None or level is None or (variant == GLOW_SCROLL and picture(glow) != picture(shown.get('Base_Tex_SRGB', glow))):
+            continue
+        if UNLIT not in done:
+            done[UNLIT] = len(pairs) // 4
+            pairs += struct.pack('<HH', *map(index, UNLIT))
+        struct.pack_into('<HBBHH', materials, 16 * i + 4, done[UNLIT], 1, 2, len(links) // 4, len(links) // 4 + 1)
+        links += struct.pack('<6H', index('Base_Tex_SRGB'), glow, index('SelfColor'), white, index('SelfColorIntensity'), level)
+    if not done:
+        return None
+    out = bytearray(m[:start1])
+    out[blocks[4][1]:blocks[4][1] + len(materials)] = materials
+    for i in range(n0):
+        kind, = struct.unpack_from('<H', m, 0x40 + 8 * i)
+        data, size = {7: (links, 4), 8: (pairs, 4), 12: (records, 8)}.get(kind, (None, 0))
+        if data is not None:
+            out += bytes(-len(out) % 16)
+            struct.pack_into('<HI', out, 0x42 + 8 * i, len(data) // size, len(out) - start0)
+            out += data
+    out += bytes(-len(out) % 16)
+    tail, new1 = bytearray(), len(out)
+    for i, (kind, (off, size)) in enumerate(rows.items()):
+        data = m[start1 + off:start1 + off + size]
+        if kind == 0:
+            data += struct.pack('<4f', 1, 1, 1, 1) + bytes(240)      # 256 bytes: the vertices keep their alignment
+        elif kind == 3:
+            data = text
+        struct.pack_into('<3I', out, at_row + 12 * i, kind, len(tail), len(data))
+        tail += data + (bytes(-len(data) % 16) if kind != 3 else b'')
+    struct.pack_into('<3I', out, 0x2c, new1 - start0, new1, len(tail))
+    return bytes(out + tail)
+
+
+def fmdl_far_pitch(m):
+    """A later game's pitch in the surroundings, seen from the air: its first picture holds masks, the
+    grass is the second one. Show that; None when there is no such material."""
+    blocks, out = fmdl_blocks(m), bytearray(m)
+    n0, n1, _, _, start1, _ = struct.unpack_from('<6I', m, 0x20)
+    text = next((start1 + o for b, o, _ in struct.iter_unpack('<3I', m[0x40 + 8 * n0:0x40 + 8 * n0 + 12 * n1]) if b == 3), None)
+    if text is None or not {4, 7, 8, 12} <= set(blocks):
+        return None
+
+    def name(i):
+        size, off = struct.unpack_from('<HI', m, blocks[12][1] + 8 * i + 2)
+        return m[text + off:text + off + size]
+    for i in range(blocks[4][0]):
+        shader, count, _, first = struct.unpack_from('<HBBH', m, blocks[4][1] + 16 * i + 4)
+        if name(struct.unpack_from('<H', m, blocks[8][1] + 4 * shader + 2)[0]) == b'pes3DDF_Pitch2020':
+            slots = {name(struct.unpack_from('<H', m, blocks[7][1] + 4 * k)[0]): blocks[7][1] + 4 * k + 2 for k in range(first, first + count)}
+            if {b'Base_Tex_SRGB', b'Base_Tex_2_SRGB'} <= set(slots):
+                out[slots[b'Base_Tex_SRGB']:slots[b'Base_Tex_SRGB'] + 2] = m[slots[b'Base_Tex_2_SRGB']:slots[b'Base_Tex_2_SRGB'] + 2]
+    return bytes(out) if out != m else None
+
 
 def fmdl_shaders(m):
     """Give materials that name their variant twice the game's (family, variant) pair. Returns the
-    new model (None when nothing changed) and the names that have no known pair."""
+    new model (None when nothing changed) and the names that have no known pair or that this game's
+    own models never use."""
     s0cnt, s1cnt, s0start, s0size, s1start, s1size = struct.unpack_from('<6I', m, 0x20)
     table = {}
     for i in range(s0cnt):
@@ -1026,6 +1324,8 @@ def fmdl_shaders(m):
                 materials.append((i, *map(index, SHADERS[name(a)])))
             else:
                 unknown.add(name(a))
+        elif name(b) and name(b) not in OWN_VARIANTS:
+            unknown.add(name(b))
     if not materials:
         return None, unknown
     out = bytearray(m[:s0start + s0size])
@@ -1054,19 +1354,50 @@ def fmdl_no_bones(m):
     return bytes(out) if out != m else None
 
 
-def fit_models(other, tag, log=print):
-    """Bring the stadium's models to the layout this game's own have; rewrite changed packages."""
+# LED advertising boards are lit by a brightness in the model. The one stadium whose boards both games
+# have (st029) uses 10000 here and 85000 in later games, where their letters glow white on ours.
+LED_LEVEL = 10000.0
+
+
+def fmdl_leds(m):
+    """Advertising boards no brighter than this game's own LED boards; None when nothing changed."""
+    blocks, out = fmdl_blocks(m), bytearray(m)
+    n0, n1, _, _, start1, _ = struct.unpack_from('<6I', m, 0x20)
+    rows = {b: start1 + o for b, o, _ in struct.iter_unpack('<3I', m[0x40 + 8 * n0:0x40 + 8 * n0 + 12 * n1])}
+    if 0 not in rows or 3 not in rows or not {4, 7, 12} <= set(blocks):
+        return None
+    for i in range(blocks[4][0]):
+        params, first = struct.unpack_from('<BxxH', m, blocks[4][1] + 16 * i + 7)
+        for k in range(first, first + params):
+            name, value = struct.unpack_from('<HH', m, blocks[7][1] + 4 * k)
+            size, at = struct.unpack_from('<HI', m, blocks[12][1] + 8 * name + 2)
+            if m[rows[3] + at:rows[3] + at + size] == b'SelfColorIntensity' \
+                    and struct.unpack_from('<f', m, rows[0] + 16 * value)[0] > LED_LEVEL:
+                struct.pack_into('<f', out, rows[0] + 16 * value, LED_LEVEL)
+    return bytes(out) if out != m else None
+
+
+def fit_models(other, tag, log=print, around=False):
+    """Bring the stadium's models to the layout this game's own have; rewrite changed packages.
+    `around`: the packages are surroundings, whose models are laid out like the stadium's."""
     for key in [k for k in other if k.lower().endswith('.fpk')]:
-        main, changed, files = key.lower().endswith(f'/#win/{tag}.fpk'), [], []
+        main, changed, files = around or key.lower().endswith(f'/#win/{tag}.fpk'), [], []
+        fixes = ((fmdl_no_bones, 'bone groups'), (fmdl_lod8, 'detail levels')) if main else ()
+        if f'/ad/#win/ad_{tag}_' in key.lower():
+            fixes = ((fmdl_leds, 'LED brightness'),)
         for path, data in fpk_read(other[key]):
             name, notes = path.rsplit('/', 1)[-1], []
             if name.lower().endswith('.fmdl') and data[:4] == b'FMDL':
+                for fix, label in ((fmdl_glow, 'self-lit materials'), (fmdl_far_pitch, 'distant pitch')):
+                    new = fix(data)
+                    if new:
+                        data, notes = new, notes + [label]
                 new, unknown = fmdl_shaders(data)
                 if new:
                     data, notes = new, notes + ['shader names']
                 if unknown:
                     log(f'{tag}: {name}: no known shader pair for {", ".join(sorted(unknown))}')
-                for fix, label in ((fmdl_no_bones, 'bone groups'), (fmdl_lod8, 'detail levels')) if main else ():
+                for fix, label in fixes:
                     new = fix(data)
                     if new:
                         data, notes = new, notes + [label]
@@ -1219,6 +1550,167 @@ def stadium_scenes(rows, number, swap):
     return out
 
 
+def later_rows(table):
+    """The (scene name, file names, conditions) rows of a later game's table_ent.bin: ten files and ten
+    conditions each, the conditions here as this game writes them (type << 8 | value)."""
+    _, strings, _, _, nb, _, _, _, at_s, _, _, at_b, _, at_p = struct.unpack_from('<14I', table)
+    ends = struct.unpack_from(f'<{strings}I', table, at_s)
+    text = [table[at_p + a:at_p + b] for a, b in zip((0,) + ends, ends)]
+    b = struct.unpack_from(f'<{nb}H', table, at_b)
+    n = b[1]
+    total = (nb - 2 - 2 * n) // 10
+    out = []
+    for i in range(n):
+        start, count = b[2 + 2 * i:4 + 2 * i]
+        for k in range(start, min(start + count, total)):
+            at = nb - 10 * (total - k)
+            out.append((text[i], [f for f in text[n + 10 * k:n + 10 * k + 10] if f],
+                        [(x & 255) << 8 | x >> 8 for x in b[at:at + 10] if x]))
+    return out
+
+
+def aerial_scenes(rows, number, swap):
+    """The rows with stadium `number` opening on the aerial shot: st002's rows for it whose surroundings
+    `swap` {file name: the stadium's own} has. They take the place of an opening it already had."""
+    others = lambda row: (row[0], [0x100 if x >> 8 == 1 else x for x in row[2]])
+    out = list(rows)
+    for row in rows:
+        if 0x102 in row[2] and any(AERIAL_CAMERA.fullmatch(f) for f in row[1]) and any(
+                f in swap and f.startswith(b'ent_obj_stadiumbg_') for f in row[1]):
+            new = [row[0], [swap.get(f, f) for f in row[1]],
+                   tuple(0x100 | number if x == 0x102 else x for x in row[2]), row[3], row[4]]
+            out.insert(next(i for i, r in enumerate(out) if r is row) + 1, new)
+            out = [r for r in out if r is new or not (0x100 | number in r[2] and others(r) == others(new))]
+    return out
+
+
+AERIAL_CAMERA = re.compile(rb'ent_001_aerial_st002_cam_[dn][fr]\.fdc')
+AROUND_DIR = 'common/demo/fixdemoobj/'
+ITEM_PATH = 36          # of the package in a scene's track of type 5
+
+
+def own_around(files, folder, name, tag, archive, log=print, later=None):
+    """The surroundings package `folder`/`name` of a pack (st004_bg/st004_bg_all) as one of stNNN_bg:
+    (its new name, {path: bytes}), or None when the pack has no such package or an empty one."""
+    have = {k.lower(): d for k, d in files.items() if k.lower().startswith(AROUND_DIR)}
+    parts = [have.get(f'{AROUND_DIR}{folder}/{WIN}/{name}{end}'.lower(), b'') for end in ('.fpk', '.fpkd')]
+    if not all(d[:6] == b'foxfpk' for d in parts) or not any(n.lower().endswith('.fmdl') and d for n, d in fpk_read(parts[0])):
+        return None
+    # the folder a pack's files name is often another than the one they are in
+    inner = {folder} | {m.decode() for d in parts for m in re.findall(rb'/fixdemoobj/(st\d{3}_bg)/', d)}
+    root, other = f'{AROUND_DIR}{tag}_bg/', {}
+
+    def own(text):
+        return re.sub('|'.join(sorted(inner)), f'{tag}_bg', text)
+    textures = {}
+    loose = {k.rsplit('/', 1)[1]: d for k, d in have.items() if k.startswith(f'{AROUND_DIR}{folder}/') and k.endswith('.ftex')}
+    of_stadium = {k.rsplit('/', 1)[1].lower() for k in files if k.startswith(f'Asset/model/bg/{tag}/') and k.lower().endswith('.ftex')}
+    moved, lost, shared = set(), set(), {}
+    pack = {k.lower(): d for k, d in files.items() if k.startswith('Asset/model/bg/common/') and k.lower().endswith('.ftex')}
+    for _, model in fpk_read(parts[0]):
+        for path, file, *_ in (fmdl_textures(model) if model[:4] == b'FMDL' else ()):
+            stem = file.rsplit('.', 1)[0]
+            low = f'{stem}.ftex'.lower()
+            there = re.fullmatch(r'/Assets/pes16/model/bg/(st\d{3})/.*', path)
+            if there and low in of_stadium:         # in the stadium's own archive, under an older id
+                moved.add(there[1])
+                continue
+            if path.startswith(SHARED):             # this game's shared folder lacks some of the later games' pictures
+                at = f'asset/{path[len("/Assets/pes16/"):]}#windx11/{stem}.ftex'.lower()
+                shared.setdefault(path, {})[stem] = pack.get(at) or later and later.find(at)
+            if f'/{AROUND_DIR[7:]}' not in path:
+                continue
+            at = f'{path.replace("/Assets/pes16/", "common/")}#windx11/{stem}.ftex'
+            d = loose.get(low) or later and later.find(at) or at.lower() in archive.files and archive.read(at.lower())
+            if not d:
+                lost.add(stem)
+                continue
+            new = normalise(d)
+            textures[own(at)] = new if ONE_MIP.search(low) else add_mips(new)
+    shared = {path: found for path, found in shared.items() if all(found.values())}
+    home = f'sourceimages/{SHARED.split("/")[-2]}'
+    for path, found in shared.items():
+        for stem, d in found.items():
+            if ftex_info(d)[0] in FTEX_DATA:
+                continue
+            new = normalise(d)
+            textures[f'{root}{home}/{path[len(SHARED):]}#windx11/{stem}.ftex'] = new if ONE_MIP.search(f'{stem}.ftex'.lower()) else add_mips(new)
+    if shared:
+        place = lambda path: f'/Assets/pes16/{root[len("common/"):]}{home}/{path[len(SHARED):]}' if path in shared else path
+        parts[0] = fpk_write(parts[0], [(n, fmdl_folders(d, place) if d[:4] == b'FMDL' else d) for n, d in fpk_read(parts[0])])
+    for end, d in zip(('.fpk', '.fpkd'), parts):
+        for old in sorted(inner - {f'{tag}_bg'}):
+            d = rename(d, old, f'{tag}_bg')
+        for old in sorted(moved - {tag}):
+            d = rename(d, f'/model/bg/{old}/', f'/model/bg/{tag}/')
+        other[f'{root}{WIN}/{own(name)}{end}'] = d
+    drop_enlighten(other, tag, log)
+    older_scenes(other, tag, log)
+    fit_models(other, tag, log, around=True)
+    fill_missing_models(other, tag, log, AROUND_DIR + '{}_bg/')
+    if lost:
+        log(f'{tag}: textures of the surroundings not found: {", ".join(sorted(lost))}')
+    return own(name), {**other, **textures}
+
+
+def own_aerial(files, tag, archive, stock, log=print, later=None):
+    """The aerial opening a pack brings: cameras, what lies around the stadium, and a table_ent.bin
+    that plays them. ({path: bytes}, {name of st002's scene file: own name}); both empty without one.
+    The light stays st002's own."""
+    have = {k.lower(): d for k, d in files.items()}
+    out, swap, packages = {}, {}, {}
+    table = have.get(TABLE)
+    if not table:
+        return out, swap
+    played = {f for _, names, conditions in later_rows(table) if any(x >> 8 == 1 and x & 255 not in (0, 2) for x in conditions)
+              for f in names}
+
+    def package(path):
+        """The path (.xml) to name for a package a scene names, or None when there is none."""
+        folder, name = path.rsplit('.', 1)[0].split('/')[-2:]
+        if (folder, name) not in packages:
+            got = own_around(files, folder, name, tag, archive, log, later)
+            if got:
+                out.update(got[1])
+            near = [f for f in (folder, 'st002_bg') if f'{AROUND_DIR}{f}/#win/{name}.fpk'.lower() in archive.files]
+            packages[folder, name] = (got and (f'{tag}_bg', got[0])) or (near and (near[0], name)) or None
+            if not packages[folder, name]:
+                log(f'{tag}: aerial: {folder}/{name} left out: no such package')
+        at = packages[folder, name]
+        return at and f'cpk_dat/{AROUND_DIR}{at[0]}/{at[1]}.xml'
+
+    def scene(name, older, keep):
+        (_, first), *rest = bundle_read(older)
+        tracks = [t for t in map(keep, scene_read(first)) if t]
+        own = name.replace('st002', tag)
+        out[SCENE_DIR + own] = bundle_write([(f'cpk_dat/{SCENE_DIR}{own}', scene_write(tracks)), *rest])
+        swap[name.encode()] = own.encode()
+        return tracks
+
+    def around(track):
+        kind, d = track
+        path = d[ITEM_PATH:ITEM_PATH + 128].split(b'\0')[0].decode('latin1')
+        new = kind == 5 and path and package(path)
+        return new and (kind, d[:ITEM_PATH] + new.encode().ljust(128, b'\0') + d[ITEM_PATH + 128:])
+
+    for weather in ('df', 'dr', 'nf'):
+        name = f'ent_obj_stadiumbg_st002_{weather}.fdc'
+        d = have.get(SCENE_DIR + name)
+        if not d or name.encode() not in played:
+            continue
+        if not scene(name, scene_older(d, stock)[0], around):
+            del out[SCENE_DIR + name.replace('st002', tag)], swap[name.encode()]
+    if not any(at and at[0] == f'{tag}_bg' for at in packages.values()):
+        return {}, {}
+    for weather in ('df', 'nf'):
+        name = f'ent_001_aerial_st002_cam_{weather}.fdc'
+        d = have.get(SCENE_DIR + name) or later and later.find(SCENE_DIR + name)
+        if d:
+            # a camera file's own light goes: as in this game, the row names one
+            scene(name, scene_older(d, stock, later and later.find)[0], lambda t: t if t[0] != 1 else None)
+    return out, swap
+
+
 class LaterGame:
     """The game a pack was made for (Football Life, PES 2021): supplies the shared files packs rely on."""
     def __init__(self, folder):
@@ -1228,6 +1720,39 @@ class LaterGame:
     def find(self, path):
         """The file at `path`, or None."""
         return next((a.read(path.lower()) for a in self.archives if path.lower() in a.files), None)
+
+
+def addon_shared(pack):
+    """{path: bytes} of the shared pictures in a pack's add-ons for every match (AddOn/<name>/Global);
+    they replace the pack's own, which may be a plain pink placeholder."""
+    return {f.relative_to(root).as_posix(): f.read_bytes() for root in sorted(Path(pack).glob('[Aa]dd[Oo]n/*/Global'))
+            for f in sorted((root / 'Asset/model/bg/common').rglob('*.ftex'))}
+
+
+def addon_tunnel(pack):
+    """{path: bytes} of a tunnel kept in an add-on folder (AddOn/<name>/Global, what the later game's
+    stadium server lays over the pack in every match): its packages, textures and walk-out scenes."""
+    out = {}
+    for root in sorted(Path(pack).glob('[Aa]dd[Oo]n/*/Global')):
+        here = {f.relative_to(root).as_posix(): f for f in sorted(root.rglob('*')) if f.is_file()}
+        if any(k.startswith(f'{PASSAGE_DIR}passage_0') and k.lower().endswith('.fpk') for k in here):
+            out.update({k: f.read_bytes() for k, f in here.items()
+                        if k.startswith(PASSAGE_DIR) or re.fullmatch(SCENE_DIR + r'ent_007_passage0\d_\w+\.fdc', k)})
+    return out
+
+
+def tunnel_scenes(scenes, find=None):
+    """The scenes of the pack's tunnels 01 to 03. Those that put a tunnel in place are left out: the
+    stadium's own does that. A camera the pack leaves to its game comes from there (`find`), else from
+    another of the pack's tunnels."""
+    walk = {n: d for n, d in scenes.items() if re.fullmatch(r'ent_007_passage0[123]_\w+\.fdc', n)
+            and b'/fixdemoobj/passage/' not in bundle_read(d)[0][1]}
+    cameras = [walk[k] for k in sorted(walk) if k.endswith('_cmn_cam.fdc')]
+    for name in sorted({f'{k[:17]}_cmn_cam.fdc' for k in walk} - set(walk)):
+        d = (find and find(SCENE_DIR + name)) or next(iter(cameras), None)
+        if d:
+            walk[name] = d
+    return walk
 
 
 def own_entrance(files, tag, game, log=print, later=None):
@@ -1259,11 +1784,12 @@ def own_entrance(files, tag, game, log=print, later=None):
         before = dict(out), dict(swap)
         donor = archive.read(f'{SCENE_DIR}ent_007_{DEMO_DONOR}_cmn_cam.fdc')
         settings = settings_for(donor, f'passage_{DEMO_DONOR}', f'passage_{tag}')
+        walk = tunnel_scenes(scenes, find)
         try:        # all of the tunnel's scenes or none: a camera without its tunnel shows nothing
-            for name in sorted(scenes):
+            for name in sorted(walk):
                 m = re.fullmatch(r'ent_007_passage0([123])(_\w+\.fdc)', name)
                 if m:
-                    convert(name, scenes[name], f'ent_007_{tag}p{m[1]}{m[2]}', settings)
+                    convert(name, walk[name], f'ent_007_{tag}p{m[1]}{m[2]}', settings)
             # what puts the tunnel in place: the stock file of a stadium with its own, pointed at this one
             own = f'ent_007_{tag}_obj.fdc'
             out[SCENE_DIR + own] = archive.read(f'{SCENE_DIR}ent_007_{DEMO_DONOR}_obj.fdc').replace(DEMO_DONOR.encode(), tag.encode())
@@ -1275,40 +1801,92 @@ def own_entrance(files, tag, game, log=print, later=None):
         except ValueError as e:
             log(f'{tag}: tunnel left out: {name}: {e}')
             (out, swap), tunnel = before, {}
-    if not swap:
+    try:
+        shot, shot_swap = own_aerial(files, tag, archive, stock, log, later)
+    except ValueError as e:
+        log(f'{tag}: aerial opening left out: {e}')
+        shot, shot_swap = {}, {}
+    out.update(shot)
+    if not swap and not shot_swap:
         return {}
     names, rows, rest = scene_rows(archive.read(TABLE))
-    new = stadium_scenes(rows, int(tag[2:]), swap)
+    new = aerial_scenes(stadium_scenes(rows, int(tag[2:]), swap), int(tag[2:]), shot_swap)
     used = {f.decode() for row in new for f in row[1]}
     out = {k: d for k, d in out.items() if not k.startswith(SCENE_DIR) or k.rsplit('/', 1)[1] in used}
     for d in [d for k, d in out.items() if k.startswith(SCENE_DIR)]:
         out.update(separate_files(d, archive.files))
     out[TABLE] = scene_table(names, new, rest)
     log(f'{tag}: own walk-out: {sum(k.startswith(SCENE_DIR) for k in out)} scene files, {len(new) - len(rows)} rows in table_ent.bin'
-        f'{", own tunnel" if tunnel else ""}')
+        f'{", own tunnel" if tunnel else ""}{", aerial opening" if shot_swap else ""}')
     return out
+
+
+def fmdl_folders(m, new):
+    """The model with each of its texture folders called new(folder), of any length."""
+    start1, size1 = struct.unpack_from('<2I', m, 0x30)
+    data = bytearray(m[:start1 + size1])
+    row = 0x40 + 8 * struct.unpack_from('<I', data, 0x20)[0] + 12 * (struct.unpack_from('<I', data, 0x24)[0] - 1)
+    kind, off, size = struct.unpack_from('<3I', data, row)
+    if kind != 3 or off + size != size1:            # the strings must be last, so that they can grow
+        return m
+    for record, folder in {r: f for f, _, r, _ in fmdl_textures(m) if new(f) != f}.items():
+        text = new(folder).encode()
+        struct.pack_into('<HI', data, record + 2, len(text), len(data) - start1 - off)
+        data += text + b'\0'
+    struct.pack_into('<I', data, row + 8, len(data) - start1 - off)
+    struct.pack_into('<I', data, 0x34, len(data) - start1)
+    return bytes(data)
+
+
+def rename_folder(d, old, new):
+    """A tunnel's package with the folder `old` called `new` in the names of its files, its scenes'
+    strings and its models' texture folders. Unlike `rename`, the two may differ in length."""
+    if len(old) == len(new):
+        return rename(d, old, new)
+    o, n, files = f'/passage/{old}/'.encode(), f'/passage/{new}/'.encode(), []
+    for path, data in fpk_read(d):
+        if data[:4] == b'\xf2box':
+            at, table, swap = struct.unpack_from('<I', data, 12)[0], b'', {}
+            for end, h, text in fox2_strings(data):
+                renamed = text.replace(o, n)
+                swap[h] = strcode(renamed) if strcode(text) == h else h
+                table += struct.pack('<QI', swap[h], len(renamed)) + renamed
+                rest = end + 12 + len(text)
+            body = bytearray(data[:at])
+            for i in range(0, at - 7, 8) if table else ():
+                h, = struct.unpack_from('<Q', body, i)
+                if swap.get(h, h) != h:
+                    struct.pack_into('<Q', body, i, swap[h])
+            data = bytes(body) + table + data[rest:] if table else data
+        elif data[:4] == b'FMDL':
+            data = fmdl_folders(data, lambda folder: folder.replace(o.decode(), n.decode()))
+        files.append((path.replace(o.decode(), n.decode()), data))
+    return fpk_write(d, files)
 
 
 def own_tunnel(files, folder, tag, archive, log=print, later=None):
     """The tunnel in `folder` as passage_stNNN, converted like the stadium's other packages."""
     parts = {k.rsplit('/', 1)[1]: d for k, d in files.items() if k.startswith(folder) and k.lower().endswith(('.fpk', '.fpkd'))}
-    found = {m.decode() for d in parts.values() for m in re.findall(rb'/fixdemoobj/passage/(passage_\w+)/', d)}
-    inner = next(iter(found), '')
-    if len(found) != 1 or not re.fullmatch(r'passage_st\d{3}', inner):
-        log(f'{tag}: tunnel left out: its scenes name {", ".join(sorted(found)) or "no tunnel"}')
+    # its own folders by name; a tunnel may be put together from several. `common` is the game's.
+    found = sorted({m.decode() for d in parts.values() for m in re.findall(rb'/fixdemoobj/passage/(\w+)/', d)} - {'common'})
+    if not any(n.lower().endswith('.fpk') and not n.startswith('light_config') for n in parts) or not found:
+        log(f'{tag}: tunnel left out: no model')
         return {}
     want = f'passage_{tag}'
     root = f'{PASSAGE_DIR}{want}/'
     other, textures = {}, {}
     for name, d in parts.items():
         own = name if name.startswith('light_config') else want + name[name.rindex('.'):]
-        other[f'{root}{WIN}/{own}'] = rename(d, inner, want)
+        for inner in found:
+            d = rename_folder(d, inner, want)
+        other[f'{root}{WIN}/{own}'] = d
     drop_enlighten(other, tag, log)
     older_scenes(other, tag, log)
     fit_models(other, tag, log)
     for k, d in files.items():
-        if k.lower().startswith(f'{PASSAGE_DIR}{inner}/') and k.lower().endswith('.ftex'):
-            textures[k[len(PASSAGE_DIR + inner) + 1:]] = add_mips(normalise(d))
+        inner, _, sub = k[len(PASSAGE_DIR):].partition('/')
+        if k.lower().startswith(PASSAGE_DIR) and inner.lower() in found and sub.lower().endswith('.ftex'):
+            textures[sub] = add_mips(normalise(d))
     # textures the pack leaves to its game's own tunnel of the same name
     have = {k.rsplit('/', 1)[1].lower() for k in textures}
     named = {m.decode() for k, d in other.items() if k.endswith('.fpk') or k.endswith('.fpkd')
@@ -1316,7 +1894,7 @@ def own_tunnel(files, folder, tag, archive, log=print, later=None):
     lost = []
     for name in sorted(n for n in named if f'{n}.ftex'.lower() not in have):
         sub = f'sourceimages/tga/#windx11/{name}.ftex'
-        d = later and (later.find(f'{PASSAGE_DIR}{inner}/{sub}'))
+        d = later and next(filter(None, (later.find(f'{PASSAGE_DIR}{inner}/{sub}') for inner in found)), None)
         if d:
             new = normalise(d)
             textures[sub] = new if ONE_MIP.search(f'{name}.ftex'.lower()) else add_mips(new)
@@ -1373,10 +1951,13 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
             other[rel] = d
     if game:
         with tempfile.TemporaryDirectory() as tmp:
-            pitch = pitch_donor(other, tag)
+            grass = pack_grass(other, tag) if 'pitch' in replace else []
+            pitch = PITCH_DONOR if grass else pitch_donor(other, tag)
             fill_from_game(other, textures, tag, donor_archive(game, tmp), tuple(p for p in replace if p != 'pitch'), log, borrowed)
             if 'pitch' in replace:
                 fill_from_game(other, textures, tag, donor_archive(game, tmp, pitch), ('pitch',), log, source=pitch, fill=())
+            if grass:
+                shape_pitch(other, tag, grass, log)
             if later:
                 common = donor_archive(game, tmp, 'common')
                 loose = {k.lower(): d for k, d in files.items() if k.lower().endswith('.ftex')}
@@ -1404,7 +1985,7 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
     extra = ('common/render/thumbnail/stadium/', 'common/render/model/bg/hit/stadium/', 'common/bg/model/bg/')
     other.update({k: d for k, d in files.items() if tag in k.lower() and k.lower().startswith(extra)})
     if game:
-        other.update({f'@{DEMO_ARCHIVE}/{k}': d for k, d in own_entrance(files, tag, game, log, later).items()})
+        other.update({f'@{DEMO_ARCHIVE}/{k}': d for k, d in own_entrance({**files, **addon_shared(pack), **addon_tunnel(pack)}, tag, game, log, later).items()})
     for rel, d in list(other.items()) + list(textures.items()):
         p = out / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -1418,7 +1999,7 @@ def main(argv=None):
     p.add_argument('out', type=Path, help='new pack folder, e.g. Sidest/stadiums/<Name>')
     p.add_argument('--budget-mb', type=float, default=BUDGET / 1e6)
     p.add_argument('--from-game', action='append', default=[], metavar='PART',
-                   help="also replace this part folder with st001's, e.g. audi (crowd); the pitch always comes from the game's stadium it fits best")
+                   help="also replace this part folder with st001's, e.g. audi (crowd); the pitch always has this game's grass, in the pack's shape")
     p.add_argument('--game', type=Path, help="this game's folder (holds dt30_g4.cpk): fills light and ad parts from st001")
     p.add_argument('--id', type=int, help='stadium id to give it (1 to 255), when its own (often 9) is taken')
     p.add_argument('--later-game', type=Path, help='folder of the game the pack was made for (Football Life, PES 2021): '

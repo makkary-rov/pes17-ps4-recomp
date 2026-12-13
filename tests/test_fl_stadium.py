@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Stadium converter: string hashes, packages, scene references and model fixes. Synthetic data only."""
 import paths  # noqa: F401  (puts scripts/ on sys.path)
+import collections
 import hashlib
 import importlib.util
+import math
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import fl_stadium as s
 
@@ -188,6 +192,13 @@ class SceneVersions(unittest.TestCase):
         self.assertEqual(s.fox2_older(self.wrap(other, entity(b'StadiumModel', 3, keep + extra), other)),
                          self.wrap(other, entity(b'StadiumModel', 2, keep), other))
 
+    def test_newer_model_array(self):
+        fox = self.wrap(entity(b'StadiumModelArray', 1, [(b'kind', 2), (b'demoGroup', 0), (b'customBits', 0)]))
+        want = bytearray(self.wrap(entity(b'StadiumModelArray', 0, [(b'kind', 2)])))
+        struct.pack_into('<H', want, 0x22, 0x1a0)       # the instance size
+        self.assertEqual(s.fox2_older(fox), bytes(want))
+        self.assertIsNone(s.fox2_older(bytes(want)))
+
     def test_this_games_scene_untouched(self):
         self.assertIsNone(s.fox2_older(self.wrap(entity(b'StadiumModel', 2, [(b'kind', 1)]))))
 
@@ -317,6 +328,280 @@ class WalkOut(unittest.TestCase):
         got = s.own_tunnel(files, s.PASSAGE_DIR + 'passage_02/', 'st041', archive, quiet)
         self.assertEqual(sorted(got), [new + '#Win/passage_st041.fpk', new + 'passage_st041.xml'])
         self.assertEqual([n for n, _ in s.fpk_read(got[new + '#Win/passage_st041.fpk'])], [inner.replace('014', '041') + 'a.fmdl'])
+
+    def test_tunnel_put_together_from_several_folders(self):
+        """The Bernabeu's: the model under one name, its pictures under two others, its lights under a
+        game tunnel's name of another length."""
+        root, new = '/Assets/pes16/demo/fixdemoobj/passage/', s.PASSAGE_DIR + 'passage_st021/'
+        old = s.PASSAGE_DIR + 'passage_02/#Win/'
+        pictures = [(root + 'passage_jj002/sourceimages/tga/', 'a_bsm.tga'), (root + 'zz/sourceimages/tga/', 'b_bsm.tga'),
+                    (root + 'common/sourceimages/', 'c_bsm.tga')]
+        lights = [root + 'passage_01/light_config.lpsh', root + 'passage_01/light_config.fox2', 'PointLight']
+        files = {old + 'passage_02.fpk': package([(root + 'passage_st002/scenes/t.fmdl', prop_model(textures=pictures))]),
+                 old + 'passage_02.fpkd': package([(root + 'passage_st002/t.fox2', scene([root + 'passage_st002/scenes/t.fmdl']))]),
+                 old + 'light_config.fpk': package([(lights[0], b'lpsh')]),
+                 old + 'light_config.fpkd': package([(lights[1], scene(lights))])}
+        archive = type('Stock', (), {'files': {}})()
+        got = s.own_tunnel(files, s.PASSAGE_DIR + 'passage_02/', 'st021', archive, quiet)
+        (name, model), = s.fpk_read(got[new + '#Win/passage_st021.fpk'])
+        self.assertEqual(name, root + 'passage_st021/scenes/t.fmdl')
+        self.assertEqual(sorted((f, n) for f, n, *_ in s.fmdl_textures(model)),
+                         [(root + 'common/sourceimages/', 'c_bsm.tga'), (root + 'passage_st021/sourceimages/tga/', 'a_bsm.tga'),
+                          (root + 'passage_st021/sourceimages/tga/', 'b_bsm.tga')])
+        want = [t.replace('passage_01', 'passage_st021') for t in lights]
+        (name, fox), = s.fpk_read(got[new + '#Win/light_config.fpkd'])
+        self.assertEqual((name, fox), (want[1], scene(want)))
+        self.assertEqual(s.fpk_read(got[new + '#Win/light_config.fpk']), [(want[0], b'lpsh')])
+
+    def test_tunnel_scenes(self):
+        def fdc(text):
+            return s.bundle_write([('x', text)])
+        places = fdc(b'cpk_dat/common/demo/fixdemoobj/passage/passage_st004/passage_st004.fpk')
+        scenes = {'ent_007_passage01_cmn_cam.fdc': fdc(b'1'), 'ent_007_passage02_cmn_pl.fdc': fdc(b'2'),
+                  'ent_007_passage02_cmn_judge.fdc': places, 'ent_001_view_st000_cam1.fdc': fdc(b'3')}
+        mine = {k: scenes[k] for k in ('ent_007_passage01_cmn_cam.fdc', 'ent_007_passage02_cmn_pl.fdc')}
+        self.assertEqual(s.tunnel_scenes(scenes), {**mine, 'ent_007_passage02_cmn_cam.fdc': fdc(b'1')})
+        game = {s.SCENE_DIR + 'ent_007_passage02_cmn_cam.fdc': fdc(b'game')}
+        self.assertEqual(s.tunnel_scenes(scenes, game.get), {**mine, 'ent_007_passage02_cmn_cam.fdc': fdc(b'game')})
+
+    def test_tunnel_in_an_add_on_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = [s.PASSAGE_DIR + 'passage_02/#Win/passage_02.fpk', s.PASSAGE_DIR + 'passage_jj002/a.ftex',
+                    s.SCENE_DIR + 'ent_007_passage02_mob.fdc']
+            for rel in ['Tunnel/Global/' + k for k in keep + [s.SCENE_DIR + 'old/ent_007_passage02_mob.fdc', 'Asset/seat.bin']] \
+                    + ['Aerial/021/' + s.SCENE_DIR + 'ent_007_passage01_mob.fdc', 'Seats/Global/Asset/seat.bin']:
+                p = Path(tmp) / 'AddOn' / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b'x')
+            self.assertEqual(sorted(s.addon_tunnel(tmp)), sorted(keep))
+            turf = Path(tmp) / 'AddOn/Turf/Global/Asset/model/bg/common/pitch/turf.ftex'
+            turf.parent.mkdir(parents=True)
+            turf.write_bytes(b'green')
+            self.assertEqual(s.addon_shared(tmp), {'Asset/model/bg/common/pitch/turf.ftex': b'green'})
+
+
+def later_table(scenes):
+    """A later game's table_ent.bin of {scene: [(files, conditions)]}; a condition is type << 8 | value."""
+    rows = [r for rs in scenes.values() for r in rs]
+    text = list(scenes) + [f for files, _ in rows for f in files + [b''] * (10 - len(files))]
+    b, at = [1, len(scenes)], 0
+    for rs in scenes.values():
+        b += [at, len(rs)]
+        at += len(rs)
+    for _, conditions in rows:
+        b += [(x & 255) << 8 | x >> 8 for x in conditions] + [0] * (10 - len(conditions))
+    ends = [sum(map(len, text[:i + 1])) for i in range(len(text))]
+    head = [0, len(text), 1, 0, len(b), 0, 0, 0, 60, 0, 0, 60 + 4 * len(ends), 0, 60 + 4 * len(ends) + 2 * len(b), 0]
+    return struct.pack('<15I', *head) + struct.pack(f'<{len(ends)}I', *ends) + struct.pack(f'<{len(b)}H', *b) + b''.join(text)
+
+
+def led_model(level, parameter='SelfColorIntensity'):
+    """A model with one material: one texture slot, then one parameter."""
+    names = ['', 'ad_led', 'Base_Tex_SRGB', parameter]
+    text, records = b'', b''
+    for n in names:
+        records += struct.pack('<HHI', 3, len(n), len(text))
+        text += n.encode() + b'\0'
+    blocks = [(4, 1, struct.pack('<HHHBBHHI', 1, 0, 0, 1, 1, 0, 1, 0)), (7, 2, struct.pack('<4H', 2, 0, 3, 1)), (12, 4, records)]
+    values, table, body = struct.pack('<8f', level, 0, 0, 0, level, 0, 0, 0), b'', b''
+    for b, n, data in blocks:
+        table += struct.pack('<HHI', b, n, len(body))
+        body += data + bytes(-len(data) % 16)
+    table += struct.pack('<6I', 0, 0, len(values), 3, len(values), len(text))
+    start = 0x40 + len(table)
+    head = b'FMDL' + struct.pack('<fQQQ', 2.03, 0x40, 0, 0)
+    head += struct.pack('<6I', 3, 2, start, len(body), start + len(body), len(values + text))
+    return head.ljust(0x40, b'\0') + table + body + values + text
+
+
+class LedBoards(unittest.TestCase):
+    def test_brightness_comes_down_to_this_games(self):
+        bright = led_model(85000.0)
+        at = bright.index(struct.pack('<f', 85000.0)) + 16          # the second value is the parameter's
+        self.assertEqual(s.fmdl_leds(bright), bright[:at] + struct.pack('<f', 10000.0) + bright[at + 4:])
+
+    def test_others_stay(self):
+        self.assertIsNone(s.fmdl_leds(led_model(5000.0)))
+        self.assertIsNone(s.fmdl_leds(led_model(85000.0, 'ScaleUParam')))
+        self.assertIsNone(s.fmdl_leds(fmdl()))
+
+    def test_only_advertising_boards(self):
+        files = {f'Asset/model/bg/st009/{p}': package([('/Assets/a.fmdl', led_model(50000.0))])
+                 for p in ('ad/#Win/ad_st009_cl.fpk', 'tv/#Win/tv_st009.fpk')}
+        was = dict(files)
+        s.fit_models(files, 'st009', quiet)
+        self.assertEqual([k for k in files if files[k] != was[k]], ['Asset/model/bg/st009/ad/#Win/ad_st009_cl.fpk'])
+
+
+def glow_model(materials):
+    """A model with a material per (variant, surface picture, glowing picture, brightness)."""
+    names, links, mats, pairs, values = [''], [], [], [], []
+    tex = sorted({t for _, a, b, _ in materials for t in (a, b)})
+
+    def index(n):
+        if n not in names:
+            names.append(n)
+        return names.index(n)
+    for i, (variant, base, glow, level) in enumerate(materials):
+        pairs.append((index('fox_3ddf_ggx'), index(variant)))
+        mats.append(struct.pack('<HHHBBHHI', index(f'm{i}'), 0, i, 2, 2, len(links), len(links) + 2, 0))
+        links += [(index('Base_Tex_SRGB'), tex.index(base)), (index('EmissiveMap_Tex_LIN'), tex.index(glow)),
+                  (index('MatParamIndex_0'), len(values)), (index('EmissiveIntensity'), len(values) + 1)]
+        values += [(47, 0, 0, 0), (level, 0, 0, 0)]
+    pictures = [(index(t), index('/Assets/t/')) for t in tex]
+    u16 = lambda rows: b''.join(struct.pack('<HH', *r) for r in rows)
+    text, records = b'', b''
+    for n in names:
+        records += struct.pack('<HHI', 3, len(n), len(text))
+        text += n.encode() + b'\0'
+    blocks = [(4, len(mats), b''.join(mats)), (6, len(pictures), u16(pictures)), (7, len(links), u16(links)),
+              (8, len(pairs), u16(pairs)), (12, len(names), records)]
+    table, body, tail = b'', b'', b''
+    for b, n, data in blocks:
+        table += struct.pack('<HHI', b, n, len(body))
+        body += data + bytes(-len(data) % 16)
+    for b, data in ((0, b''.join(struct.pack('<4f', *v) for v in values)), (2, b'\x11' * 32), (3, text)):
+        table += struct.pack('<3I', b, len(tail), len(data))
+        tail += data
+    start = 0x40 + len(table)
+    start += -start % 16
+    head = b'FMDL' + struct.pack('<fQQQ', 2.03, 0x40, 0, 0)
+    head += struct.pack('<6I', len(blocks), 3, start, len(body), start + len(body), len(tail))
+    return (head.ljust(0x40, b'\0') + table).ljust(start, b'\0') + body + tail
+
+
+def looks(m):
+    """[(variant, {slot: picture}, {parameter: value})] of a model's materials."""
+    b = s.fmdl_blocks(m)
+    n0, n1, _, _, start1, _ = struct.unpack_from('<6I', m, 0x20)
+    rows = {k: start1 + o for k, o, _ in struct.iter_unpack('<3I', m[0x40 + 8 * n0:0x40 + 8 * n0 + 12 * n1])}
+    two = lambda block, i: struct.unpack_from('<HH', m, b[block][1] + 4 * i)
+
+    def name(i):
+        _, size, off = struct.unpack_from('<HHI', m, b[12][1] + 8 * i)
+        return m[rows[3] + off:rows[3] + off + size].decode()
+    out = []
+    for i in range(b[4][0]):
+        shader, nt, np, ft, fp = struct.unpack_from('<HBBHH', m, b[4][1] + 16 * i + 4)
+        out.append((name(two(8, shader)[1]), {name(a): name(two(6, v)[0]) for a, v in (two(7, k) for k in range(ft, ft + nt))},
+                    {name(a): struct.unpack_from('<4f', m, rows[0] + 16 * v) for a, v in (two(7, k) for k in range(fp, fp + np))}))
+    return out
+
+
+class Glow(unittest.TestCase):
+    """Screens, lit windows and lamps of the later games: this game has no material that glows on top."""
+    def lit(self, picture, level):
+        return ('fox3DFW_ConstantSRGB', {'Base_Tex_SRGB': picture}, {'SelfColor': (1, 1, 1, 1), 'SelfColorIntensity': (level, 0, 0, 0)})
+
+    def test_boards_and_windows_light_up(self):
+        m = glow_model([(s.GLOW_SCROLL, 'ring', 'ring', 700), (s.GLOW, 'wall', 'window', 300), ('fox3DDF_GGX', 'stone', 'stone', 9)])
+        new = s.fmdl_glow(m)
+        self.assertEqual(looks(new), [self.lit('ring', 700), self.lit('window', 300), looks(m)[2]])
+        self.assertIn(b'\x11' * 32, new)
+        self.assertIsNone(s.fmdl_glow(new))
+
+    def test_pitch_seen_from_the_air_shows_its_grass(self):
+        m = glow_model([('pes3DDF_Pitch2020', 'masks', 'grass', 1), ('fox3DDF_GGX', 'stone', 'glow', 1)])
+        self.assertIsNone(s.fmdl_far_pitch(m))
+        m = m.replace(b'EmissiveMap_Tex_LIN', b'Base_Tex_2_SRGB\0\0\0\0')
+        at = m.index(struct.pack('<HHI', 3, 19, m.index(b'Base_Tex_2_SRGB') - struct.unpack_from('<I', m, 0x30)[0] - 2 * 2 * 16 - 32))
+        m = m[:at + 2] + struct.pack('<H', 15) + m[at + 4:]
+        new = s.fmdl_far_pitch(m)
+        self.assertEqual([x[1]['Base_Tex_SRGB'] for x in looks(new)], ['grass', 'stone'])
+        self.assertEqual(looks(s.fmdl_shaders(new)[0])[0][0], 'fox3DDF_Blin')
+
+    def test_moving_lamps_become_a_surface(self):
+        m = glow_model([(s.GLOW_SCROLL, 'cars', 'lamps', 5000)])
+        self.assertIsNone(s.fmdl_glow(m))
+        self.assertEqual(looks(s.fmdl_shaders(m)[0])[0][0], 'fox3DDF_GGX_LNM')
+
+    def test_models_without_materials_stay(self):
+        for m in (fmdl(), led_model(1.0), prop_model()):
+            self.assertIsNone(s.fmdl_glow(m))
+
+    def test_every_package_and_unknown_shaders_are_named(self):
+        key, log = 'Asset/model/bg/st009/ad/#Win/ad_st009_cl.fpk', []
+        files = {key: package([('/Assets/a.fmdl', glow_model([(s.GLOW_SCROLL, 'a', 'a', 700), ('fox3DDF_New', 'a', 'a', 1)]))])}
+        s.fit_models(files, 'st009', log.append)
+        self.assertEqual(looks(s.fpk_read(files[key])[0][1])[0], self.lit('a', 700))
+        self.assertTrue(any('fox3DDF_New' in x for x in log))
+
+
+class Aerial(unittest.TestCase):
+    """The aerial opening of packs that bring one: rows for st002 in their table, cameras, surroundings."""
+    CAM, LIGHT, AROUND = (b'ent_001_aerial_st002_cam_df.fdc', b'ent_001_aerial_st002_env_df.fdc', b'ent_obj_stadiumbg_st002_df.fdc')
+    BG = 'common/demo/fixdemoobj/st004_bg/'
+    INNER = '/Assets/pes16/demo/fixdemoobj/st007_bg/'        # as in real packs: not the folder it is in
+
+    class Stock:
+        files = {s.AROUND_DIR + 'st002_bg/#win/st002_h_star001.fpk': b''}
+
+        def find(self, name):
+            return None
+
+    def fdc(self, name, tracks):
+        return s.bundle_write([(f'cpk_dat/{s.SCENE_DIR}{name.decode()}', s.scene_write(tracks))])
+
+    def thing(self, path):
+        return 5, bytes(32) + path.encode().ljust(128, b'\0') + bytes(284)
+
+    def pack(self, stadium=9):
+        bg, light = f'cpk_dat/{self.BG}', bytes(156)
+        return {
+            s.TABLE: later_table({b'ENT_001_CMN': [([self.CAM, self.LIGHT, self.AROUND], [0x1200, 0x100 | stadium])]}),
+            s.SCENE_DIR + self.CAM.decode(): self.fdc(self.CAM, [(1, light), (6, bytes(284))]),
+            s.SCENE_DIR + self.AROUND.decode(): self.fdc(self.AROUND, [
+                self.thing(bg + 'st004_bg_all.fpk'), self.thing(bg + 'st002_h_star001.fpk'), self.thing(bg + 'gone.fpk'), self.thing('')]),
+            self.BG + '#Win/st004_bg_all.fpk': package([(self.INNER + 'a.fmdl', fmdl())]),
+            self.BG + '#Win/st004_bg_all.fpkd': package([(self.INNER + 'a.fox2', scene([self.INNER + 'a.fmdl', self.INNER + 'b.fmdl']))]),
+            self.BG + '#Win/gone.fpk': bytes(48), self.BG + '#Win/gone.fpkd': bytes(48)}
+
+    def test_rows_of_a_later_table(self):
+        rows = {b'A': [([b'x', b'y'], [0x1200, 0x100])], b'B': [([b'z'], [0x109]), ([b'w'], [0x1201, 0x115])]}
+        self.assertEqual(s.later_rows(later_table(rows)), [(b'A', [b'x', b'y'], [0x1200, 0x100]), (b'B', [b'z'], [0x109]),
+                                                           (b'B', [b'w'], [0x1201, 0x115])])
+
+    def test_the_packs_own_set(self):
+        out, swap = s.own_aerial(self.pack(), 'st009', self.Stock, self.Stock(), quiet)
+        self.assertEqual(swap, {f: f.replace(b'st002', b'st009') for f in (self.CAM, self.AROUND)})
+        inner = self.INNER.replace('st007', 'st009')
+        self.assertEqual([n for n, _ in s.fpk_read(out[s.AROUND_DIR + 'st009_bg/#Win/st009_bg_all.fpk'])], [inner + 'a.fmdl', inner + 'b.fmdl'])
+
+        def tracks(name):
+            return s.scene_read(s.bundle_read(out[s.SCENE_DIR + name.replace(b'st002', b'st009').decode()])[0][1])
+        # an empty package and one that is nowhere are not waited for; the game's own is used where the pack has none
+        self.assertEqual([t[s.ITEM_PATH:].split(b'\0')[0].decode().rsplit('fixdemoobj/')[-1] for _, t in tracks(self.AROUND)],
+                         ['st009_bg/st009_bg_all.xml', 'st002_bg/st002_h_star001.xml'])
+        self.assertEqual([k for k, _ in tracks(self.CAM)], [6])
+
+    def test_shared_pictures_come_along(self):
+        """Folders this game may lack pictures of: copied when the pack or the later game has them all."""
+        pack, grass = self.pack(), '/Assets/pes16/model/bg/common/pitch/'
+        pack[self.BG + '#Win/st004_bg_all.fpk'] = package([(self.INNER + 'a.fmdl', prop_model(textures=[
+            (grass, 'turf.tga'), ('/Assets/pes16/model/bg/common/other/', 'gone.tga')]))])
+        pack[self.BG + '#Win/st004_bg_all.fpkd'] = package([(self.INNER + 'a.fox2', scene([self.INNER + 'a.fmdl']))])
+        pack['Asset/model/bg/common/pitch/#windx11/turf.ftex'] = b'picture'
+        with patch.object(s, 'normalise', lambda d: d), patch.object(s, 'add_mips', lambda d: d), \
+                patch.object(s, 'ftex_info', lambda d: (4,)):
+            out, _ = s.own_aerial(pack, 'st009', self.Stock, self.Stock(), quiet)
+        home = 'demo/fixdemoobj/st009_bg/sourceimages/common/pitch/'
+        self.assertEqual(out[f'common/{home}#windx11/turf.ftex'], b'picture')
+        model = s.fpk_read(out[s.AROUND_DIR + 'st009_bg/#Win/st009_bg_all.fpk'])[0][1]
+        self.assertEqual(sorted(t[0] for t in s.fmdl_textures(model)), ['/Assets/pes16/' + home, '/Assets/pes16/model/bg/common/other/'])
+
+    def test_none_without_a_row_that_plays_it(self):
+        pack = self.pack(stadium=2)                     # the later game's own row for another stadium
+        self.assertEqual(s.own_aerial(pack, 'st009', self.Stock, self.Stock(), quiet), ({}, {}))
+        del pack[s.TABLE]                               # Stamford Bridge: no table at all
+        self.assertEqual(s.own_aerial(pack, 'st009', self.Stock, self.Stock(), quiet), ({}, {}))
+
+    def test_rows_for_the_stadium(self):
+        row = WalkOut.row
+        view, own = row(self, 0, [b'view'], 0x1200, 0x100), row(self, 0, [b'mine'], 0x1200, 0x109)
+        stock = row(self, 0, [self.CAM, self.LIGHT, self.AROUND], 0x1200, 0x102)
+        other, wait = row(self, 0, [self.CAM, self.LIGHT], 0x1201, 0x102), row(self, 1, [b'wait', self.AROUND], 0x1200, 0x102)
+        got = s.aerial_scenes([view, own, stock, other, wait], 9, {self.CAM: b'cam', self.AROUND: b'around'})
+        self.assertEqual(got, [view, stock, row(self, 0, [b'cam', self.LIGHT, b'around'], 0x1200, 0x109), other, wait])
 
 
 class Skeletons(unittest.TestCase):
@@ -490,6 +775,105 @@ class Pitch(unittest.TestCase):
         self.assertEqual(s.pitch_donor({}, 'st041'), 'st001')
 
 
+FLAT = struct.pack('<8e', 0, 1, 0, 1, 1, 0, 0, 1)       # normal, tangent
+
+
+def grass_place(x, z):
+    return struct.pack('<2f', .5 + .00715 * x, .5 + .01267 * z)
+
+
+def pitch_model(grass, shader='pes3DDF_Turf5_LNM', lines=((0, .01, 0), (1, .01, 0), (0, .01, 1))):
+    """A pitch of two meshes as this game has them: grass (the triangles given), then lines."""
+    names, text, records = ['', shader, 'fox3DDC_Blin_LNM'], b'', b''
+    for n in names:
+        records += struct.pack('<HHI', 3, len(n), len(text))
+        text += n.encode() + b'\0'
+    corners = [p for t in grass for p in t]
+    fit = lambda b: b + bytes(-len(b) % 16)    # noqa: E731
+    pos = fit(b''.join(struct.pack('<3f', *p) for p in corners))
+    rest = fit(b''.join(FLAT + grass_place(x, z) for x, _, z in corners))
+    index = fit(struct.pack(f'<{len(corners)}H', *range(len(corners))))
+    streams = [(0, 1, 12, 0, 0), (1, 2, 24, 1, 0), (1, 1, 24, 3, 0), (0, 1, 12, 0, len(pos)), (1, 2, 20, 1, len(rest))]
+    buffers = [pos + b''.join(struct.pack('<3f', *p) for p in lines) + bytes(12), rest + b'\x77' * 64, index + struct.pack('<3H', 0, 1, 2) + bytes(10)]
+    rows, off = b'', 0
+    for kind, data in zip((0, 0, 1), buffers):
+        rows += struct.pack('<4I', kind, len(data), off, 0)
+        off += len(data)
+    blocks = {
+        3: b''.join(struct.pack('<4x4H4xIIQ16x', i, i, 0, n, first, n, i * 2)
+                    for i, (n, first) in enumerate(((len(corners), 0), (3, len(index) // 2)))),
+        4: b''.join(struct.pack('<HHHBBHHI', 0, 0, i, 0, 0, 0, 0, 0) for i in range(2)), 8: struct.pack('<4H', 0, 1, 0, 2),
+        9: struct.pack('<2BxxHH', 3, 4, 0, 0) + struct.pack('<2BxxHH', 2, 4, 3, 4),
+        10: b''.join(struct.pack('<4BI', *x) for x in streams), 12: records, 13: struct.pack('<8f', 60, 0, 40, 1, -60, 0, -40, 1),
+        14: rows, 16: struct.pack('<I3f', 2, 1, 1, 1),
+        17: struct.pack('<8I', 0, len(corners), 0, len(corners), 0, 3, 0, 3)}
+    counts = {3: 2, 4: 2, 8: 2, 9: 2, 10: 5, 12: 3, 13: 1, 14: 3, 16: 1, 17: 4}
+    table, body = b'', b''
+    for b, data in blocks.items():
+        table += struct.pack('<HHI', b, counts[b], len(body))
+        body += fit(data)
+    tail = b''.join(buffers)
+    table += struct.pack('<6I', 2, 0, len(tail), 3, len(tail), len(text))
+    start = 0x40 + len(table) + -(0x40 + len(table)) % 16
+    head = b'FMDL' + struct.pack('<fQQQ', 2.03, 0x40, 0, 0)
+    head += struct.pack('<6I', len(blocks), 2, start, len(body), start + len(body), len(tail + text))
+    return (head.ljust(0x40, b'\0') + table).ljust(start, b'\0') + body + tail + text
+
+
+def square(x, z, y=0.):
+    """Two triangles from -x, -z to x, z."""
+    a, b, c, d = (-x, y, -z), (-x, y, z), (x, y, z), (x, y, -z)
+    return [(a, b, c), (a, c, d)]
+
+
+class PitchShape(unittest.TestCase):
+    def test_grass_gets_the_shape_and_lines_stay(self):
+        stock, want = pitch_model(square(58, 40)), square(50, 30, -.25) + [((50., 0., 0.), (50., 0., 10.), (56., 0., 0.))]
+        new = s.fmdl_pitch(stock, want)
+        self.assertEqual(s.fmdl_grass(new), (want, [0]))
+        points = list(dict.fromkeys(p for t in want for p in t))
+        b, data = s.fmdl_blocks(new), section1(new, 2)
+        rows = list(struct.iter_unpack('<4I', new[b[14][1]:b[14][1] + 48]))
+        self.assertEqual(data[rows[1][2]:rows[1][2] + 24 * len(points)], b''.join(FLAT + grass_place(x, z) for x, _, z in points))
+        # the lines: same points, other vertex data and triangle, all at their new places
+        p, v = (struct.unpack_from('<I', new, b[10][1] + 8 * i + 4)[0] for i in (3, 4))
+        self.assertEqual(struct.unpack_from('<9f', data, p), struct.unpack('<9f', struct.pack('<9f', 0, .01, 0, 1, .01, 0, 0, .01, 1)))
+        self.assertEqual(data[rows[1][2] + v:rows[1][2] + v + 64], b'\x77' * 64)
+        first, count = struct.unpack_from('<2I', new, b[3][1] + 0x30 + 16)
+        self.assertEqual(struct.unpack_from(f'<{count}H', data, rows[2][2] + 2 * first), (0, 1, 2))
+        self.assertEqual(section1(new, 3), section1(stock, 3))
+        self.assertEqual(list(struct.iter_unpack('<2I', new[b[17][1]:b[17][1] + 32])), [(0, 9), (0, 9), (0, 3), (0, 3)])
+        self.assertEqual([round(v, 2) for v in s.fmdl_reach(new)], [56, 34.08, 52.95, 34.08])     # never less than the lines
+
+    def test_triangles_turned_over_are_turned_back(self):
+        stock = pitch_model(square(58, 40))
+        self.assertEqual(s.fmdl_grass(s.fmdl_pitch(stock, [t[::-1] for t in square(50, 30)]))[0], square(50, 30))
+
+    def test_another_layout_is_refused(self):
+        self.assertIsNone(s.fmdl_pitch(pitch_model(square(58, 40), 'fox3DDF_Blin'), square(50, 30)))
+        self.assertIsNone(s.fmdl_pitch(pitch_model(square(58, 40)), []))
+
+    def test_split_keeps_surface_and_joins(self):
+        got = s.split_triangles(square(57, 38), 5)
+        self.assertLessEqual(max(math.dist(t[i], t[i - 1]) for t in got for i in range(3)), 5)
+        self.assertAlmostEqual(sum(abs((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])) / 2 for a, b, c in got), 4 * 57 * 38)
+        sides = collections.Counter(frozenset((t[i], t[i - 1])) for t in got for i in range(3))
+        alone = [p for p, n in sides.items() if n == 1]         # only the outer edge may have one triangle
+        self.assertTrue(all(any(len({p[k] for p in pair}) == 1 and abs(next(iter(pair))[k]) == v for k, v in ((0, 57), (2, 38)))
+                            for pair in alone))
+        self.assertLessEqual(max(sides.values()), 2)
+
+    def test_package(self):
+        key = 'Asset/model/bg/st009/pitch/#Win/pitch_st009.fpk'
+        pack = {key: package([('/Assets/p.fmdl', pitch_model(square(50, 30), 'pes3DDF_Pitch2020'))])}
+        tris = s.pack_grass(pack, 'st009')
+        self.assertEqual(tris, square(50, 30))
+        game = {key: package([('/Assets/p.fmdl', pitch_model(square(58, 40)))])}
+        s.shape_pitch(game, 'st009', tris, quiet)
+        self.assertEqual(max(p[0] for t in s.pack_grass(game, 'st009') for p in t), 50)
+        self.assertEqual(s.pack_grass({}, 'st009'), [])
+
+
 class SharedTextures(unittest.TestCase):
     SHARED = '/Assets/pes16/model/bg/common/staff/common/sourceimages/tga/'
     INNER = 'asset/model/bg/common/staff/common/sourceimages/tga/#windx11/'
@@ -566,6 +950,25 @@ class MissingModels(unittest.TestCase):
         other = {side: package([(SCENES + 'a.fmdl', fmdl())]), side + 'd': scene([SCENES + 'a.fmdl', SCENES + 'b.fmdl'])}
         s.fill_missing_models(other, 'st009', quiet)
         self.assertEqual([n for n, _ in s.fpk_read(other[side])], [SCENES + 'a.fmdl', SCENES + 'b.fmdl'])
+
+    def test_invisible_models_are_placed_once(self):
+        """Parc des Princes placed its 23 missing houses and trees 1438 times: 10,000 draws of nothing, 3-5 fps."""
+        want = [SCENES + n + '.fmdl' for n in ('floor', 'house')]
+        paths = [s.strcode(p.encode()) for p in want]
+        text = b''.join(struct.pack('<QI', s.strcode(p.encode()), len(p)) + p.encode() for p in want) + bytes(12)
+
+        def placed(counts):
+            ents = b''
+            for path, count in zip(paths, counts):
+                props = struct.pack('<QBBHHH16xQ8x', 1, s.FILE_PTR, 0, 1, 0x20, 0x30, path)
+                props += struct.pack('<QBBHHH16x', s.LOCATORS, 13, 1, count, 0x20, 0x20 + 16 * count) + bytes(range(16)) * count
+                size = 0x40 + len(props)
+                ents += struct.pack('<3H4sQ8xHQ2H3I12x', 0x40, 0x1a0, 0, b'ent\0', 1, 0, s.MODEL_ARRAY, 2, 0, 0x40, size, size) + props
+            return struct.pack('<5I', 0x786f62f2, 53, 2, 0x20 + len(ents), 0x20) + bytes(12) + ents + text
+
+        other = {PKG: package([(want[0], fmdl())]), PKG + 'd': package([('/Assets/a.fox2', placed((5, 7)))])}
+        s.fill_missing_models(other, 'st009', quiet)
+        self.assertEqual(s.fpk_read(other[PKG + 'd']), [('/Assets/a.fox2', placed((5, 0)))])     # the real model keeps its places
 
     def test_complete_package_untouched(self):
         want = [SCENES + 'center1.fmdl']

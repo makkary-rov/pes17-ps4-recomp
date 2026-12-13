@@ -6,7 +6,8 @@
  *   of the archive.
  * - Stadium packs (Sidest/stadiums/<Name>/Asset/model/bg/stNNN/...) are used as they come: the model
  *   files become a generated stNNN.cpk, the stadium gets a row in Stadium.bin and an id in the
- *   stadium list, and the pack's other stadium files go where the game keeps those of other stadiums. */
+ *   stadium list, and the pack's other stadium files go where the game keeps those of other stadiums.
+ *   Of a pack's walk-out table (table_ent.bin) only the rows for its stadium are used. */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "runtime_sidest.h"
@@ -47,6 +48,7 @@ struct Pack {
     SynthFile *files; size_t count, cap, ignored;
     unsigned char *head; int64_t head_len, total;
     int has_hit, served;
+    char *scenes; int scenes_rank; /* its table_ent.bin */
     Override archive; /* Asset/model/bg/stNNN.cpk */
 };
 static Override *overrides;
@@ -76,7 +78,7 @@ static int stadium_tag_at(const char *p) {
 static void free_pack(Pack *p) {
     if (!p) return;
     for (size_t i=0;i<p->count;++i) { free(p->files[i].dir); free(p->files[i].file); free(p->files[i].host); }
-    free(p->files); free(p->head); free(p->archive.key); free(p->archive.name); free(p->archive.host); free(p);
+    free(p->files); free(p->head); free(p->scenes); free(p->archive.key); free(p->archive.name); free(p->archive.host); free(p);
 }
 static void free_overrides(void) {
     for (size_t i=0;i<override_total;++i) { free(overrides[i].key); free(overrides[i].name); free(overrides[i].host); }
@@ -102,6 +104,14 @@ static int add_override(Collect *c,const char *relative,const char *host,int64_t
     slashes(name); slashes(key); lowercase(key);
     c->items[c->count++]=(Override){key,name,path,size,rank,0,0,pack,NULL,NULL};
     return 0;
+}
+#define SCENE_TABLE "common/demo/fixdemo/ent/table_ent.bin"
+static int is_scene_table(const char *relative) { /* "@<archive>/" + SCENE_TABLE */
+    const char *slash=relative[0]=='@' ? strpbrk(relative,"/\\") : NULL;
+    char low[64];
+    if (!slash || strlen(slash+1)>=sizeof(low)) return 0;
+    snprintf(low,sizeof(low),"%s",slash+1); slashes(low); lowercase(low);
+    return !strcmp(low,SCENE_TABLE);
 }
 /* In a stadium pack only the stadium's own files are used: the model folder and the stadium's files
  * elsewhere under Asset/model/bg go into the generated archive (-1), and so do its settings under
@@ -132,6 +142,13 @@ static int walk(Collect *c,const char *root,size_t root_len,const char *dir,int 
             const char *relative=child+root_len+1;
             int keep=pack ? pack_keeps(pack,relative) : 1;
             if (keep<=0) { if (!keep) pack->ignored++; continue; }
+            if (pack && is_scene_table(relative)) { /* combined with the other packs', see merge_scenes */
+                if (!pack->scenes || rank>=pack->scenes_rank) {
+                    free(pack->scenes); pack->scenes=copy_string(child); pack->scenes_rank=rank;
+                    if (!pack->scenes) result=-1;
+                }
+                continue;
+            }
             result=add_override(c,relative,child,size,rank,pack ? pack->id : 0);
         }
     }
@@ -787,6 +804,158 @@ static unsigned char *patch_stadium_order(const unsigned char *raw,size_t len,in
     return out;
 }
 
+/* table_ent.bin: which scene files a walk-out uses (docs/modding/stadiums.md). u32 header: rows, strings,
+ * 0, u32 values, u16 values, bytes, pool size, then the offsets of the rows' last u32, the string ends, 0,
+ * the u32s, the u16s, the bytes and the pool. The u16s: scene count, unknown, (rows, running end) per
+ * scene, 5 conditions per row. A condition is type<<8|value; type 1 is the stadium, 0x100 any without a
+ * row. The strings: scene names, 8 file names per row. What follows the rows is kept as it is. */
+typedef struct { const unsigned char *s; uint32_t n; } Text;
+typedef struct { uint32_t scene; Text file[8]; uint16_t cond[5]; unsigned char a[8], last[4]; } SceneRow;
+typedef struct {
+    uint32_t scenes, count, total, strings, na, nb, nc; uint16_t b1;
+    Text *text; SceneRow *rows; const unsigned char *a, *b, *c, *last;
+} SceneTable;
+static uint16_t le16(const unsigned char *p) { return (uint16_t)(p[0]|p[1]<<8); }
+static void free_scenes(SceneTable *t) { free(t->text); free(t->rows); t->text=NULL; t->rows=NULL; }
+static int parse_scenes(SceneTable *t,const unsigned char *d,size_t len) {
+    memset(t,0,sizeof(*t));
+    if (len<0x38) return -1;
+    uint32_t h[14];
+    for (int i=0;i<14;++i) h[i]=le32(d+4*i);
+    if ((uint64_t)h[7]+4ull*h[0]>len || (uint64_t)h[8]+4ull*h[1]>len || (uint64_t)h[10]+4ull*h[3]>len ||
+        (uint64_t)h[11]+2ull*h[4]>len || (uint64_t)h[12]+h[5]>len || (uint64_t)h[13]+h[6]>len || h[4]<2) return -1;
+    t->total=h[0]; t->strings=h[1]; t->na=h[3]; t->nb=h[4]; t->nc=h[5];
+    t->last=d+h[7]; t->a=d+h[10]; t->b=d+h[11]; t->c=d+h[12];
+    t->scenes=le16(t->b); t->b1=le16(t->b+2);
+    if (2+2*t->scenes>t->nb) return -1;
+    for (uint32_t i=0;i<t->scenes;++i) t->count+=le16(t->b+4+4*i);
+    if (!t->count || t->count>t->total || 2ull*t->count>t->na || 2ull+2ull*t->scenes+5ull*t->count>t->nb ||
+        t->scenes+8ull*t->count>t->strings) return -1;
+    t->text=malloc(t->strings*sizeof(Text)); t->rows=malloc(t->count*sizeof(SceneRow));
+    uint32_t start=0;
+    for (uint32_t i=0;t->text && i<t->strings;++i) {
+        uint32_t end=le32(d+h[8]+4*i);
+        if (end<start || end>h[6]) { free_scenes(t); return -1; }
+        t->text[i]=(Text){d+h[13]+start,end-start}; start=end;
+    }
+    if (!t->text || !t->rows) { free_scenes(t); return -1; }
+    uint32_t r=0;
+    for (uint32_t s=0;s<t->scenes;++s)
+        for (uint32_t k=le16(t->b+4+4*s);k;--k,++r) {
+            SceneRow *row=&t->rows[r];
+            row->scene=s;
+            memcpy(row->file,t->text+t->scenes+8*r,sizeof(row->file));
+            for (int i=0;i<5;++i) row->cond[i]=le16(t->b+2*(2+2*t->scenes+5*r+i));
+            memcpy(row->a,t->a+8*r,8); memcpy(row->last,t->last+4*r,4);
+        }
+    return 0;
+}
+static int same_conditions(const SceneRow *x,const SceneRow *y) { /* but for the stadium */
+    for (int i=0;i<5;++i)
+        if ((x->cond[i]>>8==1 ? 0x100 : x->cond[i])!=(y->cond[i]>>8==1 ? 0x100 : y->cond[i])) return 0;
+    return x->scene==y->scene;
+}
+static int row_for(const SceneRow *r,int id) { for (int i=0;i<5;++i) if (r->cond[i]==(0x100|id)) return 1; return 0; }
+static unsigned char *write_scenes(const SceneTable *t,const SceneRow *rows,uint32_t count,size_t *out_len) {
+    uint32_t rest_text=t->strings-t->scenes-8*t->count, rest_a=t->na-2*t->count, rest_last=t->total-t->count,
+             rest_b=t->nb-2-2*t->scenes-5*t->count;
+    Buf ends={0},last={0},a={0},b={0},pool={0}; uint16_t end=0;
+    #define U16(v) do { uint16_t v_=(uint16_t)(v); unsigned char w_[2]={(unsigned char)v_,(unsigned char)(v_>>8)}; bput(&b,w_,2); } while (0)
+    #define STR(x) do { bput(&pool,(x).s,(x).n); unsigned char w_[4]; put_le32(w_,(uint32_t)pool.n); bput(&ends,w_,4); } while (0)
+    U16(t->scenes); U16(t->b1);
+    for (uint32_t s=0,r=0;s<t->scenes;++s) {
+        uint16_t n=0;
+        while (r<count && rows[r].scene==s) { ++r; ++n; }
+        end=(uint16_t)(end+n); U16(n); U16(end);
+        STR(t->text[s]);
+    }
+    for (uint32_t r=0;r<count;++r) {
+        for (int i=0;i<8;++i) STR(rows[r].file[i]);
+        for (int i=0;i<5;++i) U16(rows[r].cond[i]);
+        bput(&a,rows[r].a,8); bput(&last,rows[r].last,4);
+    }
+    for (uint32_t i=0;i<rest_text;++i) STR(t->text[t->strings-rest_text+i]);
+    #undef U16
+    #undef STR
+    bput(&b,t->b+2*(size_t)(t->nb-rest_b),2*(size_t)rest_b);
+    bput(&a,t->a+4*(size_t)(t->na-rest_a),4*(size_t)rest_a);
+    bput(&last,t->last+4*(size_t)t->count,4*(size_t)rest_last);
+    const Buf *part[6]={&ends,&last,&a,&b,NULL,&pool};
+    uint32_t at[6], pos=0x38;
+    for (int i=0;i<6;++i) { at[i]=pos; pos+=part[i] ? (uint32_t)part[i]->n : t->nc; }
+    const uint32_t h[14]={(uint32_t)last.n/4,(uint32_t)ends.n/4,0,(uint32_t)a.n/4,(uint32_t)b.n/2,t->nc,(uint32_t)pool.n,
+                          at[1],at[0],0,at[2],at[3],at[4],at[5]};
+    unsigned char *out=ends.bad||last.bad||a.bad||b.bad||pool.bad ? NULL : malloc(pos);
+    if (out) {
+        for (int i=0;i<14;++i) put_le32(out+4*i,h[i]);
+        for (int i=0;i<6;++i) if (part[i] ? part[i]->n : t->nc) memcpy(out+at[i],part[i] ? part[i]->b : t->c,part[i] ? part[i]->n : t->nc);
+        *out_len=pos;
+    }
+    free(ends.b); free(last.b); free(a.b); free(b.b); free(pool.b);
+    return out;
+}
+static int read_all(int fd,void *buf,size_t n,int64_t off);
+static unsigned char *read_host(const char *path,size_t *len) {
+    int64_t size=0;
+    if (!is_file(path,&size) || size<=0 || size>(16<<20)) return NULL;
+    int fd=open(path,O_RDONLY|O_BINARY);
+    unsigned char *b=fd>=0 ? malloc((size_t)size) : NULL;
+    if (b && read_all(fd,b,(size_t)size,0)) { free(b); b=NULL; }
+    if (fd>=0) close(fd);
+    *len=(size_t)size;
+    return b;
+}
+/* A converted pack has the game's whole table with rows for its stadium added. Its own rows go into
+ * `raw`, each behind the rows of the same scene with the same other conditions. */
+static unsigned char *merge_scenes(const unsigned char *raw,size_t len,size_t *out_len) {
+    SceneTable base;
+    if (parse_scenes(&base,raw,len)) { printf("Sidest: the game's table_ent.bin is not understood: no stadium pack gets its own walk-out\n"); return NULL; }
+    uint32_t count=base.count; size_t added=0;
+    SceneRow *rows=malloc(count*sizeof(*rows));
+    unsigned char **bytes=calloc(pack_total,sizeof(*bytes)), *out=NULL; /* the rows point into these */
+    int bad=!rows || !bytes;
+    if (!bad) memcpy(rows,base.rows,count*sizeof(*rows));
+    for (size_t k=0;!bad && k<pack_total;++k) {
+        const Pack *p=packs[k];
+        if (!p->scenes) continue;
+        SceneTable t; size_t n=0;
+        bytes[k]=read_host(p->scenes,&n);
+        if (!bytes[k] || parse_scenes(&t,bytes[k],n)) {
+            printf("Sidest: stadium pack %s: its table_ent.bin is not understood: the default walk-out is used\n",p->name);
+            continue;
+        }
+        uint32_t own_rows=0;
+        for (uint32_t i=0;i<t.count;++i) own_rows+=(uint32_t)row_for(&t.rows[i],p->id);
+        if (!own_rows || (uint64_t)count+own_rows>0xFFFF) { free_scenes(&t); continue; }
+        uint32_t kept=0;
+        for (uint32_t i=0;i<count;++i) if (!row_for(&rows[i],p->id)) rows[kept++]=rows[i];
+        count=kept;
+        SceneRow *q=realloc(rows,((size_t)count+own_rows)*sizeof(*rows));
+        if (!q) { bad=1; free_scenes(&t); break; }
+        rows=q;
+        for (uint32_t i=0;i<t.count;++i) {
+            if (!row_for(&t.rows[i],p->id)) continue;
+            SceneRow row=t.rows[i]; const Text name=t.text[row.scene];
+            uint32_t s=0;
+            while (s<base.scenes && (base.text[s].n!=name.n || memcmp(base.text[s].s,name.s,name.n))) ++s;
+            if (s==base.scenes) continue;
+            row.scene=s;
+            uint32_t at=0; int same=0;
+            for (uint32_t j=0;j<count;++j) {
+                if (same_conditions(&rows[j],&row)) { at=j+1; same=1; }
+                else if (!same && rows[j].scene<=s) at=j+1;
+            }
+            memmove(rows+at+1,rows+at,(count-at)*sizeof(*rows));
+            rows[at]=row; ++count; ++added;
+        }
+        free_scenes(&t);
+    }
+    if (!bad && added) out=write_scenes(&base,rows,count,out_len);
+    for (size_t k=0;bytes && k<pack_total;++k) free(bytes[k]);
+    free(bytes); free(rows); free_scenes(&base);
+    return out;
+}
+
 /* ---- views --------------------------------------------------------------------------------- */
 typedef struct { int64_t start,len; Override *o; } Ext;
 typedef struct { int64_t off,len; unsigned char *buf; } Mem; /* bytes the loader serves from memory */
@@ -858,8 +1027,18 @@ static unsigned char *entry_bytes(const Utf *t,uint32_t r,int csize,int cext,int
     *len=(size_t)size;
     return b;
 }
-/* The stadium list and Stadium.bin get the rows of the stadium packs. */
-static Override *generated_for(SidestView *v,const char *key,const Utf *t,uint32_t r,int csize,int cext,int coff,int fd,int64_t base) {
+/* The stadium list, Stadium.bin and the walk-out table get the rows of the stadium packs; the last
+ * one also when a mod of another kind replaces it. */
+static Override *generated_for(SidestView *v,const char *key,const Override *mod,const Utf *t,uint32_t r,int csize,int cext,int coff,int fd,int64_t base) {
+    if (!strcmp(key,SCENE_TABLE)) {
+        size_t len=0,out_len=0, with=0;
+        for (size_t k=0;k<pack_total;++k) with+=packs[k]->scenes!=NULL;
+        unsigned char *orig=!with ? NULL : mod ? read_host(mod->host,&len) : entry_bytes(t,r,csize,cext,coff,fd,base,&len);
+        unsigned char *out=orig ? merge_scenes(orig,len,&out_len) : NULL;
+        free(orig);
+        return out ? own(v,key,"(stadium packs: walk-out rows added)",out,(int64_t)out_len) : NULL;
+    }
+    if (mod) return NULL;
     int stadiums=!strcmp(key,"common/etc/pesdb/stadium.bin"), list=!strcmp(key,"common/etc/data_st_list.bin"),
         order=!strcmp(key,"common/etc/pesdb/stadiumorder.bin"), conf=!strcmp(key,"common/etc/pesdb/stadiumorderinconfederation.bin");
     if (!pack_total || (!stadiums && !list && !order && !conf)) return NULL;
@@ -1068,7 +1247,8 @@ static SidestView *build_view(const char *host_path,int host_fd,int verbose) {
         if (!o) o=find_override(key);
         if (o) claimed[o-overrides]=1;
         for (size_t k=0;!o && k<pack_total;++k) if (!strcmp(key,packs[k]->archive.key)) { o=&packs[k]->archive; pack_seen[k]=1; }
-        if (!o) o=generated_for(v,key,&t,r,csize,cext,coff,host_fd,base);
+        Override *made=generated_for(v,key,o,&t,r,csize,cext,coff,host_fd,base);
+        if (made) o=made;
         if (!o) continue;
         int64_t rel=cursor-base;
         uint64_t old_size=0;

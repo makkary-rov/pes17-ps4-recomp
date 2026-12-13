@@ -361,6 +361,13 @@ Football Life's name `.fpk` files where this game names `.xml`. Whether this gam
 known. Player animation is mostly referenced by name in the newer files (18.7 KB against 552 KB for
 `ent_007_passage01_cmn_pl`), so missing animations may have to come along.
 
+**LED brightness (2026-12-13).** Ribbon boards and other LED boards in `ad_stNNN_*.fmdl` (shader
+`pes3DFW_Constant_SRGB_Bill`) are lit by the model's `SelfColorIntensity`. The one stadium with the same board set in both
+games, st029 (`normal`), has 10,000 here and 85,000 in Football Life [V]; this game's own LED boards use 5,000 or 10,000,
+Football Life's 3,000 to 85,000. At 85,000 Tottenham's letters glow white here (seen by the user), so the converter lowers
+boards above 10,000 to 10,000 (`fmdl_leds`). Big screens (`tv_*`) have 50,000 in both games and stay. Seen in a match
+on Tottenham (2026-12-13): the user called it mostly ok.
+
 **Distant surroundings** for the aerial shots: `fixdemoobj/stNNN_bg` with `ent_obj_stadiumbg_stNNN_*`. Stock
 has st002 and st024; six packs ship one or more.
 
@@ -412,7 +419,8 @@ With `--game` the converter now gives those files names of the stadium's own and
 Bridge: 24); all stock rows stay. The tunnel becomes `passage_stNNN` with the pack's own lights; the
 `ent_007_stNNN_obj.fdc` that places it is st007's with the id changed. Everything goes to `@dt12_ps4.cpk` in the pack.
 `--later-game <folder>` takes what packs expect from Football Life itself: for Stamford Bridge 55 tunnel textures and
-10 animations (`.gani`; a person's body needs converting, see below). SubNorm, Emissive, NrmUV_LR and Adjust_GGX materials become the closest one here.
+10 animations (`.gani`; a person's body needs converting, see below). SubNorm, NrmUV_LR and Adjust_GGX materials become the closest one here;
+for the glowing (Emissive) ones see below.
 
 **The match hung before the tunnel, three times (2026-12-13): a Sidest bug, fixed** [V]. Read from the stuck game:
 the thread FileReadProcess sat in the retry loop of guest 0x156ad80 with state 1, error 3 (file not found) for
@@ -485,6 +493,15 @@ The tunnel then looked right in a match [V: user, 2026-12-13].
 
 **Bare ground before the boards, and staff without textures** (2026-12-13; fixed in the converter, both right in a match [V: user]):
 
+- *Pitch shape (2026-12-13, later; replaces the choice by size below).* A stock pitch that fits best still overlaps or ends
+  short: st042 at the Bernabeu lay over 252 m2 of side turf at exactly the same height, and st002 at Tottenham reached 2 m
+  further and brought its technical area's lines, 41 m out. Both flickered [V: user, measured]. The converter now takes st015's
+  pitch (material, pictures, the field's lines) and lays its grass on the pack's own triangles (`shape_pitch`,
+  `fmdl_pitch`). All stock pitches except st014 and all 13 packs place the main grass pictures by one rule, u = 0.5 + 0.00715 x,
+  v = 0.5 + 0.01267 z, in metres [V]; a few stock ones stray at the edges. Triangles are cut to 5 m sides. Checked on all 13
+  packs: same area, lines unchanged. At Tottenham the pack's turf now lies 17 to 26 mm under the grass; Stamford Bridge's 5 mm
+  does not flicker in a match. Seen in matches on Bernabeu and Tottenham: the user confirmed the pitches [V]. The mowing pattern is st015's;
+  `pitch_grain` of some packs is laid out like this game's `pitch_grain_nomip`, so it may be usable [I].
 - *Pitch.* Later pitches use a shader this game lacks, so the pitch comes from this game. st001's was always used; it
   reaches 54.7 m behind the goals and 36.2 m to one touchline, Stamford Bridge's 57.2 and 37.9 [V]. `pitch_donor` now
   picks the stock pitch that fits best (table `PITCHES`); here st015, the same size. Its grass pattern is st015's.
@@ -521,9 +538,139 @@ three older track sizes: type 5 with 440 bytes (119), type 0 with 40 (18) and ty
 Anfield, Giuseppe Meazza, San Siro, Signal Iduna Park, Wanda Metropolitano and the `common` folder. Converting does not
 prove a scene plays: only Stamford Bridge's have been seen.
 
-Open: each pack carries a whole `table_ent.bin`, so with two such packs only one gets
-its walk-out; Sidest should add the rows itself, as it does for Stadium.bin. The packs that ship a `table_ent.bin`
-of their own (Etihad, Meazza, Paris, San Siro, Bernabeu, Wanda) are not handled.
+**Several packs with their own walk-out (2026-12-13).** Each converted pack carries a whole `table_ent.bin`. Sidest now
+takes only the rows for the pack's stadium id from it and puts them into the game's table (or the one of a mod of
+another kind), each behind the rows of the same scene with the same other conditions (`merge_scenes` in
+`runtime_sidest.c`, test `test_walk_out_tables`). On the real files: Stamford Bridge or Tottenham alone gives the pack's
+own file byte for byte, both together keep their 24 and 26 rows and all 3,035 stock rows in order [V]. From a pack's
+Football Life `table_ent.bin` (other layout: 10 file names and 10 conditions per row, 71 scenes, 5,500 rows) only the aerial
+rows are used; see "Aerial opening" below.
+
+**Aerial opening (2026-12-13).** `ENT_001_CMN` opens on an aerial shot where a stadium has a row with
+`ent_001_aerial_stNNN_cam_*` (camera), `_env_*` (light) and `ent_obj_stadiumbg_stNNN_*` (surroundings); here only st002
+(4 rows: day, day rain, night, night rain) and st024 (dry night) do. These rows have conditions 0x1001 and 0x200: which
+matches that excludes is not known.
+
+Only aerial openings that a pack really has are carried over (user's decision, 2026-12-13). An attempt to build one for
+Stamford Bridge from Chelsea's unused cameras and st024's surroundings played in a match, but with no outside to the stands
+and Rio's streets around them; it was removed. st002's surroundings do not fit other stadiums either: their ground is 11 m
+above the pitch, with Camp Nou's roof in the same package.
+
+**How Football Life plays an aerial opening (2026-12-13, from its files, scripts and archives) [V].** Only what
+`table_ent.bin` names is played. All of its archives hold one such table (`dt12_g4.cpk`) and `SiderAddons` holds 252 more;
+none names `ent_001_aerial_st009_*` or has that shot for stadium 9. So Chelsea's four aerial cameras are unused leftovers,
+and Stamford Bridge opens with the general cameras (`ent_001_view_st000_cam1`, `_cam2`), as does Tottenham.
+
+A pack with a working aerial brings the whole set itself: a `table_ent.bin` (stadium 2's aerial rows given the pack's id),
+the cameras and light under st002's names, `ent_obj_stadiumbg_st002_*`, and its own surroundings package.
+
+| Pack | Table | Aerial scene files | Surroundings |
+|---|---|---|---|
+| Etihad | yes | 8 | `st004_bg`, `st007_bg`, 100 MB |
+| Giuseppe Meazza | yes | 12 | `st004_bg`, 17 MB |
+| Parc des Princes | yes | 9 | `st039_bg`, 28 MB |
+| San Siro | yes | 180 | `st004_bg`, 14 MB |
+| Santiago Bernabeu | yes | 8 | `st002_bg`, `st007_bg`, 144 MB |
+| Wanda Metropolitano | yes | 7 | `st056_bg`, 62 MB |
+| Emirates | yes | 5 | `st004_bg`, 66 MB |
+| Anfield | no | 8 | `st002_bg`, `st004_bg`, `st007_bg`, 294 MB |
+| Wembley | no | 1 (add-on) | `st002_bg`, 278 MB |
+| Stamford Bridge, Tottenham, Signal Iduna, Molineux, others | no | 0 | none (Signal Iduna: `st051_bg`, 66 MB) |
+
+**What the converter does with such a set (`own_aerial`, 2026-12-13).** It looks in the pack's table for `ENT_001_CMN` rows
+with `ent_001_aerial_st002_*` for the pack's stadium, converts the cameras and `ent_obj_stadiumbg_st002_*` under the
+stadium's own name, and adds a copy of each of st002's four rows for the stadium. The surroundings move to `stNNN_bg`.
+
+- Later games' `StadiumModelArray` is version 1 (two more properties); here it is version 0 with an instance size of 0x1a0.
+- Their scenes name 23 to 49 models that the packages lack; every stock package is complete, so invisible ones are added.
+- Surroundings that exist nowhere are taken out of the scene: the game waits for them for ever. The game's own is used
+  where the pack has none.
+- Not carried over: the set's light (st002's own is used), the walk-out aerials `ENT_016` and `ENT_020`, result scenes, AddOn
+  folders.
+- Trial on ten packs [V]: Etihad, Bernabeu, Meazza, Paris, San Siro and Wanda get four rows each; Stamford Bridge, Tottenham,
+  Anfield and Signal Iduna get none. Bernabeu: every file and model its rows name exists, and a drawing shows the whole
+  stadium in its streets. Bernabeu's plays in a match (user, 2026-12-13); the others have not been seen [?].
+- Paris names the shader `pes3DDF_Pitch2020` in its surroundings, which has no counterpart here; handled, see
+  "Parc des Princes" below.
+- Etihad's table says stadium 3, its files 9.
+
+The outside of the stadium is in the surroundings package (checked in Etihad's and the Emirates'), not in the match model.
+Stamford Bridge's match model has one-sided stands and no outer walls, in the original as in the converted pack.
+
+## Glowing screens, windows and lamps (`fmdl_glow`, 2026-12-13)
+
+Later games light a surface with a second picture: `fox3DDF_GGX_Emissive` and `fox3DDF_GGX_Emissive_UVScroll`
+(`EmissiveMap_Tex_LIN`, `EmissiveIntensity`, and `UV0_Speed_U/V` to scroll). No stock stadium or tunnel here has either [V].
+Bernabeu uses the scrolling one for its ribbon boards and the ring under its roof: passed through as it was, the boards
+showed in red and black and the ring did not glow. Nothing reported it, because the name is well formed.
+
+This game's own screens, windows and lamps are unlit: `fox_3dfw_constant_srgb` / `fox3DFW_ConstantSRGB`, one picture
+`Base_Tex_SRGB`, parameters `SelfColor` and `SelfColorIntensity` (stock: 500 to 15,000). The converter turns the glowing
+materials into it with the glowing picture and the pack's own brightness. Bernabeu's boards have 700; this game's LED
+boards have 10,000 behind a dot mask that lets through 8.5% on average, so about 850.
+
+- Lost: the scrolling (the ring moves at 0.15 in Football Life and stands still here), and the daylight on the surface.
+- A scrolling material whose glow is another picture than its surface (moving car lamps) becomes a plain GGX surface.
+- Also lit now: Bernabeu's neighbouring houses at night and the tunnel lamps (`ps014_light100`, 3,200) of Stamford Bridge,
+  Tottenham and Paris, once those packs are converted again.
+- The converter now names every material variant that no stock stadium or tunnel uses.
+
+Seen in a match (user, 2026-12-13): Bernabeu's ribbon boards are right in some scenes, red in others, and flash red in
+some. So the missing material was not the whole cause, or the new one brings its own fault; the rest is unknown [?]. Put
+aside by the user. The roof ring was not commented on.
+
+## Tunnels in an add-on folder (2026-12-13)
+
+Bernabeu keeps its tunnel in `AddOn/Tunnel/Global/common/demo/...`. Football Life lays `AddOn/<name>/Global` over the pack
+in every match (`modules/common/stadiums.lua`; names listed in `addon_config.ini`), so it is part of the stadium. Of the
+14 packs only Bernabeu does this; the converter takes such a tunnel (`addon_tunnel`) and nothing else from the add-ons.
+
+- The tunnel is put together from several: model `passage_st002`, pictures in `passage_jj002` and `zz`, lights under
+  `passage_01`. All become `passage_stNNN`; names of another length need the string tables rewritten (`rename_folder`).
+- Its lights are this game's own `passage_01` ones, unchanged [V].
+- Tunnel 02, the one a stadium without rows gets, has no camera in the add-on: Football Life plays its own there, and the
+  converter takes that (`tunnel_scenes`). Its `cmn_judge` and `cmn_referee` files are no referees but place other tunnels
+  (`passage_st002`, `passage_st004`); they are left out, and this game's own referees stand there.
+- The player scene needs 22 animations from Football Life (`--later-game`).
+
+The tunnel works in a match (user, 2026-12-13) [V].
+
+## Parc des Princes (st039, converted and installed 2026-12-13)
+
+Keeps its own id. 138 MB in the match archive; tunnel, aerial opening (four rows) and the normal ad boards are its own, the
+other board sets st001's. Conversion took over 3 minutes the first time (140 BC7 textures). Seen by the user in a match: right, apart from the frame rate below.
+
+- `pes3DDF_Pitch2020`, the pitch in the surroundings as seen from the air: its `Base_Tex_SRGB` holds masks (purple), the
+  grass is `Base_Tex_2_SRGB`. The converter shows that with `fox3DDF_Blin` (`fmdl_far_pitch`); no lines or mowing pattern.
+- That picture, `turf_bsm_alp_rgba32`, is plain pink in 12 of the 13 packs' shared folder; the real one comes from
+  `AddOn/Turf/Global`, which the converter now reads for shared pictures (`addon_shared`).
+- This game's `common.cpk` has no `turf_*` pictures. Shared folders a surroundings model names are now copied to
+  `stNNN_bg/sourceimages/common/` when the pack or the later game has all the pictures named there.
+- Staff shirts: `fox3DDF_GGX_LayerSRGBBl` becomes `fox3DDF_Blin_LayerSRGBBl_LNM`, which has the same texture slots.
+  Tottenham's have it unconverted.
+
+**For the release:** it already bundles embeddable Python 3.14 (`scripts/make_release.py`), but not Pillow, which the
+converter needs for BC7, BC5 and DXT3 textures and for making smaller mips.
+
+### 3-5 fps in the aerial opening
+
+The scene names 23 models the pack lacks (houses, trees, cars). A missing model crashes the game, so the
+converter adds an invisible copy of the smallest model there is, here a floor of 7 meshes. The scene places
+the 23 at about 1430 spots, and an invisible model costs its draws all the same:
+
+| Aerial scene | Draws (meshes x places, counted from the files) |
+| --- | ---: |
+| Paris before | 10,132 |
+| Paris now | 199 |
+| The game's busiest own (st002) | 5,325 |
+| Bernabeu | 3,774 |
+
+`fox2_place_once` now empties the `locators` list of those `StadiumModelArray` entities, which is how the
+game's own scenes store a model placed once. Real models keep all their places. The user saw it run
+smoothly in a match afterwards.
+
+The tunnel ran at about 25 fps instead of 30. Its scene is light (24 draws, 3,559 triangles, the same as
+Tottenham's), so the tunnel model is not the reason; cause unknown [?].
 
 ## Same stadium in both games: Neu Sonne Arena (st046)
 
@@ -629,15 +776,17 @@ Put aside on 2026-12-13 (user: adding them may bring new problems):
 
 Also open for Football Life packs:
 
-- Tottenham: the printed mat on the grass beside the goal and a patch by the boards flicker, probably because they lie at the
-  same height as the replaced pitch [?]. Minor, put aside by the user. A seated person by the boards is plain red and black;
+- Tottenham: the flickering beside the goal and by the boards came from the replaced pitch, see "Pitch shape". A seated person by the boards is plain red and black;
   whether that is the right texture is not checked.
-- Only walk-out cameras (`_st000_`) and tunnels are taken from a pack; aerial, view and half-time scenes are not.
-- One pack at a time has its walk-out, because each carries a whole `table_ent.bin`; packs with a table of their own (Etihad,
-  Meazza, Paris, San Siro, Bernabeu, Wanda) are not handled.
+- Walk-out cameras (`_st000_`), tunnels and aerial openings are taken from a pack; its view, half-time and result scenes are
+  not.
+- Of the converted aerial openings only Santiago Bernabeu's (st021) has been seen in the game.
 - Loading up to the tunnel takes about 50 s, one file at a time; a stock tunnel has not been timed to compare.
 - GPU resets at the match menu: cause unknown.
-- A pack's own stadium light (`af/ar`) and pitch are not carried over; textures in format 12 are not handled.
+- Before packs can simply be dropped in: conversion on start (25 to 39 s per pack by hand today, result to be kept), ids given
+  automatically (most packs are st009), working without a Football Life install for shared textures, a clear message for packs
+  that cannot work, and the remaining packs tried in matches.
+- A pack's own stadium light (`af/ar`) and mowing pattern are not carried over; textures in format 12 are not handled.
 - The size limit of about 192 MiB; conversion when a pack is dropped in the folder.
 - Permanent id for London; Anfield needs converting again.
 

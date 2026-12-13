@@ -67,6 +67,81 @@ static unsigned char *wesys(const unsigned char *data,size_t n,size_t *out_len) 
     const unsigned char head[3]={5,0x10,0x81};
     return wrap(head,data,n,1,out_len);
 }
+/* A walk-out table (table_ent.bin) of 2 scenes and one row of the second part. A row: scene, stadium, one
+ * other condition, name of its first file. Same layout as the game's. */
+typedef struct { int scene, stadium, other; const char *file; } EntRow;
+static size_t ent_table(unsigned char *out,const EntRow *rows,int n) {
+    unsigned char ends[2048],last[512],a[512],b[1024],pool[2048]; size_t ne=0,nl=0,na=0,nb=0,np=0;
+    #define P32(buf,at,v) (put_le32((buf)+4*(at),(uint32_t)(v)),++(at))
+    #define P16(v) (b[2*nb]=(unsigned char)(v),b[2*nb+1]=(unsigned char)((v)>>8),++nb)
+    #define ENT_NAME(t) do { size_t k_=strlen(t); memcpy(pool+np,t,k_); np+=k_; P32(ends,ne,np); } while (0)
+    int count[2]={0}, end=0;
+    for (int i=0;i<n;++i) count[rows[i].scene]++;
+    ENT_NAME("ENT_A"); ENT_NAME("ENT_B");
+    P16(2); P16(77); for (int i=0;i<2;++i) { end+=count[i]; P16(count[i]); P16(end); }
+    for (int i=0;i<n;++i) {
+        ENT_NAME(rows[i].file); for (int k=1;k<8;++k) ENT_NAME("");
+        P16(0x1200|rows[i].other); P16(0x100|rows[i].stadium); for (int k=0;k<3;++k) P16(0);
+        P32(a,na,0); P32(a,na,3); P32(last,nl,0);
+    }
+    ENT_NAME("ORDER"); P16(501); P32(a,na,502); P32(last,nl,503);
+    uint32_t at=0x38;
+    uint32_t h[14]={(uint32_t)nl,(uint32_t)ne,0,(uint32_t)na,(uint32_t)nb,3,(uint32_t)np};
+    h[8]=at; at+=4*(uint32_t)ne; h[7]=at; at+=4*(uint32_t)nl; h[10]=at; at+=4*(uint32_t)na; h[11]=at; at+=2*(uint32_t)nb; h[12]=at; at+=3; h[13]=at;
+    for (int i=0;i<14;++i) put_le32(out+4*i,h[i]);
+    memcpy(out+h[8],ends,4*ne); memcpy(out+h[7],last,4*nl); memcpy(out+h[10],a,4*na); memcpy(out+h[11],b,2*nb); memcpy(out+h[12],"abc",3); memcpy(out+h[13],pool,np);
+    return at+np;
+}
+static void put_bytes(const char *side,const char *rel,const void *data,size_t n) {
+    char path[1200]; snprintf(path,sizeof(path),"%s/%s",side,rel);
+    make_dirs(path);
+    FILE *f=fopen(path,"wb"); assert(f && fwrite(data,1,n,f)==n && !fclose(f));
+}
+#define ENT_DIR "common/demo/fixdemo/ent"
+static void check_table(const char *cpk,const EntRow *rows,int n) {
+    unsigned char want[8192]; size_t wn=ent_table(want,rows,n);
+    int fd=open(cpk,O_RDONLY|O_BINARY); assert(fd>=0);
+    SidestView *v=sidest_view_open(cpk,fd); assert(v);
+    int64_t total=sidest_view_size(v);
+    unsigned char *img=malloc((size_t)total); assert(img);
+    assert(sidest_view_pread(v,fd,img,(uint64_t)total,0)==total);
+    uint64_t off,size;
+    assert(cpk_find(img,ENT_DIR,"table_ent.bin",&off,&size));
+    assert(size==wn && !memcmp(img+off,want,wn));
+    free(img); sidest_view_free(v); close(fd);
+}
+/* Each converted pack carries a whole walk-out table: the game's with rows for its own stadium. Two
+ * such packs must both keep theirs. */
+static void test_walk_out_tables(const char *side,const char *game) {
+    char cpk[700]; snprintf(cpk,sizeof(cpk),"%s/demo.cpk",game);
+    unsigned char t[8192]; size_t n;
+    const EntRow stock[]={{0,0,0,"a_day"},{0,2,0,"a_day_2"},{0,0,1,"a_night"},{1,0,0,"b"}};
+    const EntRow four[]={{0,0,0,"a_day"},{0,2,0,"a_day_2"},{0,4,0,"a_day_4"},{0,0,1,"a_night"},{0,4,1,"a_night_4"},{1,0,0,"b"}};
+    const EntRow nine[]={{0,0,0,"a_day"},{0,2,0,"a_day_2"},{0,9,0,"a_day_9"},{0,0,1,"a_night"},{1,0,0,"b"},{1,9,0,"b_9"}};
+    const EntRow both[]={{0,0,0,"a_day"},{0,2,0,"a_day_2"},{0,4,0,"a_day_4"},{0,9,0,"a_day_9"},{0,0,1,"a_night"},{0,4,1,"a_night_4"},{1,0,0,"b"},{1,9,0,"b_9"}};
+    unsigned char stock_bytes[8192]; n=ent_table(stock_bytes,stock,4);
+    FxEntry entries[]={{ENT_DIR,"table_ent.bin",stock_bytes,n}};
+    fx_build_entries(cpk,entries,1);
+    rm_tree(side); assert(!mkdir(side,0755));
+    put_mod(side,"stadiums/Anfield/Asset/model/bg/st004/#Win/st004.fpk","MODEL-FOUR");
+    n=ent_table(t,four,6); put_bytes(side,"stadiums/Anfield/@demo.cpk/" ENT_DIR "/table_ent.bin",t,n);
+    assert(sidest_configure(side)>=0); check_table(cpk,four,6);
+    put_mod(side,"stadiums/Wembley/Asset/model/bg/st009/#Win/st009.fpk","MODEL-NINE");
+    n=ent_table(t,nine,6); put_bytes(side,"stadiums/Wembley/@demo.cpk/" ENT_DIR "/table_ent.bin",t,n);
+    assert(sidest_configure(side)>=0); check_table(cpk,both,8);
+    /* the rows also go into the table of a mod of another kind */
+    const EntRow mod[]={{0,0,0,"mod_day"},{1,0,0,"b"}};
+    const EntRow mod_both[]={{0,0,0,"mod_day"},{0,4,0,"a_day_4"},{0,9,0,"a_day_9"},{0,4,1,"a_night_4"},{1,0,0,"b"},{1,9,0,"b_9"}};
+    n=ent_table(t,mod,2); put_bytes(side,"other/Cutscenes/" ENT_DIR "/table_ent.bin",t,n);
+    assert(sidest_configure(side)>=0); check_table(cpk,mod_both,6);
+    rm_tree(side); assert(!mkdir(side,0755));
+    /* a damaged table is left out, the other pack's still works */
+    put_mod(side,"stadiums/Anfield/Asset/model/bg/st004/#Win/st004.fpk","MODEL-FOUR");
+    n=ent_table(t,four,6); put_bytes(side,"stadiums/Anfield/@demo.cpk/" ENT_DIR "/table_ent.bin",t,n);
+    put_mod(side,"stadiums/Wembley/Asset/model/bg/st009/#Win/st009.fpk","MODEL-NINE");
+    put_bytes(side,"stadiums/Wembley/@demo.cpk/" ENT_DIR "/table_ent.bin",t,n-9);
+    assert(sidest_configure(side)>=0); check_table(cpk,four,6);
+}
 
 int main(void) {
     (void)fx_build_archive;
@@ -213,8 +288,10 @@ int main(void) {
     put_mod(side,"other/Cutscenes/common/demo/fixdemo/ent/cut_data/ent_audi_middleidle.fdc","shared cutscene");
     assert(sidest_configure(side)==1);
 
+    test_walk_out_tables(side,game);
+
     sidest_configure(NULL);
     rm_tree(root);
-    printf("Sidest stadium packs: generated archive, Stadium.bin row, list id, collision data, thumbnail PASS\n");
+    printf("Sidest stadium packs: generated archive, Stadium.bin row, list id, collision data, thumbnail, walk-out rows PASS\n");
     return 0;
 }
