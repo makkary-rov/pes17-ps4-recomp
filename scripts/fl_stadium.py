@@ -11,16 +11,19 @@ import collections
 import hashlib
 import io
 import math
+import os
 import re
 import struct
 import sys
 import tempfile
 import zlib
+from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fl_kits import Archive, _mip_entry, bc3_encode, ftex_info  # noqa: E402
+from fl_thin import fmdl_stub, thin_models  # noqa: E402
 from fl_scene import StockScenes, bundle_read, bundle_write, scene_older, scene_read, scene_write, separate_files, settings_for
 
 TEXTURE_LIMIT = 1024
@@ -212,6 +215,18 @@ def normalise(d):
     elif fmt not in (0, 2, 4):
         raise ValueError(f'texture format {fmt} is not one this game uses')
     return write_ftex(d, datas)
+
+
+def normalise_all(datas):
+    """normalise() of each texture, on several processor cores when that is worth starting them."""
+    work = [len(d) * (20 if ftex_info(d)[0] in (FTEX_BC7, FTEX_BC5, FTEX_DXT3) else 1) for d in datas]
+    workers = min(8, (os.cpu_count() or 2) - 1, len(datas))
+    if workers < 2 or sum(work) < 20 << 20:
+        return [normalise(d) for d in datas]
+    order = sorted(range(len(datas)), key=lambda i: -work[i])       # the slowest first, so that no core ends on one
+    with ProcessPoolExecutor(workers) as pool:
+        done = dict(zip(order, pool.map(normalise, [datas[i] for i in order])))
+    return [done[i] for i in range(len(datas))]
 
 
 # Stock textures without smaller mips are only these; community exports leave them out everywhere,
@@ -513,8 +528,9 @@ def own_textures(other, textures, tag, stock, find, log=print):
             if d is None:
                 absent.add(name)
             elif ftex_info(d)[0] not in FTEX_DATA:
-                d = normalise(d)
-                found[name] = d if ONE_MIP.search(n) else add_mips(d)
+                found[name] = d
+        for name, d in zip(list(found), normalise_all(list(found.values()))):
+            found[name] = d if ONE_MIP.search(name.lower()) else add_mips(d)
         second = folder[:len(SHARED) - len('common/')] + tag + '/' + folder[len(SHARED):]
         if folder.lower().startswith(DEMO.lower()):
             second = f'/Assets/pes16/model/bg/{tag}/demo/sourceimages/tga/'
@@ -839,6 +855,12 @@ def fox2_place_once(fox, models):
     return bytes(out) + fox[str_off:]
 
 
+def fmdl_empty(m):
+    """No bytes, or a model without a mesh (448 bytes in Football Life, to hide a part of a stadium). This
+    game looks up the mesh groups of every model and ends in an access violation at guest 0x1a07e07."""
+    return not m or (m[:4] == b'FMDL' and not fmdl_blocks(m).get(3, (0,))[0])
+
+
 def fill_missing_models(other, tag, log=print, root='asset/model/bg/{}/'):
     """Add an invisible model for each one a scene names but its package lacks. PES 2019 community
     packs share one st009 scene naming 12 models (back1 ... right2) and ship center1-3 only. A
@@ -850,16 +872,19 @@ def fill_missing_models(other, tag, log=print, root='asset/model/bg/{}/'):
         if base < 0 or pkg is None:
             continue
         files = fpk_read(pkg)
-        files = [(name, d) for name, d in files if d or not name.lower().endswith('.fmdl')]      # an empty model is none
+        files = [(name, d) for name, d in files if not (name.lower().endswith('.fmdl') and fmdl_empty(d))]      # an empty model is none
         names = {name for name, _ in files}
         gone = sorted({path for _, path in fox2_file_ptrs(other[key][base:])
                        if path and path.lower().endswith('.fmdl')} - names)
         if not gone:
             continue
-        models = [d for name, d in files if name.lower().endswith('.fmdl')]
+        models = [d for name, d in files if name.lower().endswith('.fmdl')] or [
+            d for k in sorted(other) if k.lower().endswith('.fpk') for name, d in fpk_read(other[k])
+            if name.lower().endswith('.fmdl') and not fmdl_empty(d)]
         if not models:
-            raise ValueError(f'{key} names {len(gone)} models and its package has none')
-        blank = fmdl_invisible(min(models, key=len))
+            raise ValueError(f'{key} names {len(gone)} models and the stadium has none')
+        small = min(models, key=len)
+        blank = fmdl_stub(small) or fmdl_invisible(small)
         other[key[:-1]] = fpk_write(pkg, files + [(path, blank) for path in gone])
         if other[key].startswith(b'foxfpk'):
             hashes, scenes = {strcode(path.encode()) for path in gone}, fpk_read(other[key])
@@ -1157,6 +1182,12 @@ SHADERS = {
     'pes3DFW_Glass': ('pes_3dfw_glass', 'pes3DFW_Glass_LNM'),
     'pes3DFW_Glass_NrmUV': ('pes_3dfw_glass_nrmuv', 'pes3DFW_Glass_NrmUV_LNM'),
     'fox3DDC_Blin': ('fox_3ddc_basic', 'fox3DDC_Blin_LNM'),
+    'fox3DDF_Blin_NC': ('fox_3ddf_basic_nrmuv', 'fox3DDF_Blin_NC_LNM'),
+    'fox3DDF_Blin_Translucent_NC': ('fox_3ddf_translucent', 'fox3DDF_Blin_Translucent_NC_LNM'),
+    'pes3DDC_Puddle': ('pes_3ddc_puddle', 'pes3DDC_Puddle_LNM'),
+    'fox3DDF_Blin_LayerMul': ('fox_3ddf_layer', 'fox3DDF_Blin_LayerMul_LNM'),
+    'fox3DFW_Glass_CommonRef': ('fox_3dfw_glass_commonref', 'fox3DFW_Glass_CommonRef_LNM'),
+    'fox3DDF_Blin_LayerBl_MaskUV': ('fox_3ddf_layer_maskuv', 'fox3DDF_Blin_LayerBl_MaskUV_LNM'),
 }
 
 
@@ -1174,8 +1205,18 @@ LATER_VARIANTS = {
     'fox3DDF_GGX_SubNorm_LR': 'fox3DDF_GGX',
     'fox3DDF_GGX_TexAnim_NC': 'fox3DDF_GGX_NC',
     'fox3DDC_GGX': 'fox3DDC_Blin',
+    'fox3DDC_GGX_AlphaMask': 'fox3DDC_Blin',     # lying snow, see SNOW
+    'pes3DDC_Puddle_GGX': 'pes3DDC_Puddle',
     'pes3DFW_Glass2': 'pes3DFW_Glass',
     'pes3DFW_Glass2_NrmUV': 'pes3DFW_Glass_NrmUV',
+    'pes3DFW_Glass2_ShadowLayer_ShadowUV': 'pes3DFW_Glass',
+    'pes3DFW_Glass3_NrmUV': 'fox3DFW_Glass_CommonRef',
+    'fox3DDF_Blin_Translucent_SubTrm': 'fox3DDF_Blin_Translucent',
+    'fox3DDF_GGX_LayerBl_MaskUV': 'fox3DDF_Blin_LayerBl_MaskUV',
+    'pes3DFW_Glass3': 'fox3DFW_Glass_CommonRef',    # mirrors the surroundings, not a picture of its own
+    'fox3DDF_GGX_LayerMul': 'fox3DDF_Blin_LayerMul',
+    'fox3DDF_GGX_LayerBl_SubNorm_MaskUV': 'fox3DDF_Blin_LayerBl_SubNorm_MaskUV',
+    'pes3DDC_Adjust_100_GGX': 'pes3DDC_Adjust_100',
 }
 
 # The variants this game's own stadiums and tunnels use, with the suffix _LNM or without it.
@@ -1319,11 +1360,11 @@ def fmdl_shaders(m):
         a, b = struct.unpack_from('<HH', m, table[8][2] + 4 * i)
         if name(b) in LATER_VARIANTS:
             materials.append((i, *map(index, SHADERS[LATER_VARIANTS[name(b)]])))
-        elif name(a) and name(a) == name(b):
-            if name(a) in SHADERS:
-                materials.append((i, *map(index, SHADERS[name(a)])))
+        elif name(a) and name(a).lower() == name(b).lower():
+            if name(b) in SHADERS:
+                materials.append((i, *map(index, SHADERS[name(b)])))
             else:
-                unknown.add(name(a))
+                unknown.add(name(b))
         elif name(b) and name(b) not in OWN_VARIANTS:
             unknown.add(name(b))
     if not materials:
@@ -1377,6 +1418,22 @@ def fmdl_leds(m):
     return bytes(out) if out != m else None
 
 
+# Snow lying on the ground in a later game's stadium, shown there in snow only. No stadium of this game has
+# such a layer, so it would show it in every match.
+SNOW = re.compile(r'_snow\.fmdl$', re.I)
+
+
+def fmdl_groups(m):
+    """The model with the mesh entries that name a group it does not have moved to its first one, or None.
+    This game looks the group up without a check (guest 0x1a07e07): whatever lies behind the list is read."""
+    blocks, out = fmdl_blocks(m), bytearray(m)
+    groups, (count, at) = blocks.get(1, (0, 0))[0], blocks.get(2, (0, 0))
+    for i in range(count if groups else 0):
+        if struct.unpack_from('<H', m, at + 32 * i + 4)[0] >= groups:
+            struct.pack_into('<H', out, at + 32 * i + 4, 0)
+    return bytes(out) if out != m else None
+
+
 def fit_models(other, tag, log=print, around=False):
     """Bring the stadium's models to the layout this game's own have; rewrite changed packages.
     `around`: the packages are surroundings, whose models are laid out like the stadium's."""
@@ -1388,7 +1445,9 @@ def fit_models(other, tag, log=print, around=False):
         for path, data in fpk_read(other[key]):
             name, notes = path.rsplit('/', 1)[-1], []
             if name.lower().endswith('.fmdl') and data[:4] == b'FMDL':
-                for fix, label in ((fmdl_glow, 'self-lit materials'), (fmdl_far_pitch, 'distant pitch')):
+                if SNOW.search(name) and not fmdl_empty(data):
+                    data, notes = fmdl_invisible(data), ['snow hidden']
+                for fix, label in ((fmdl_glow, 'self-lit materials'), (fmdl_far_pitch, 'distant pitch'), (fmdl_groups, 'mesh groups')):
                     new = fix(data)
                     if new:
                         data, notes = new, notes + [label]
@@ -1535,7 +1594,8 @@ def scene_table(names, rows, rest):
 
 def stadium_scenes(rows, number, swap):
     """The rows with the default stadium's copied for stadium `number` in every scene `swap` changes
-    ({file name: the stadium's own}), each copy behind the rows with the same other conditions."""
+    ({file name: the stadium's own}), each copy behind the rows with the same other conditions. A row the
+    game has for this number already goes: it plays the first that fits (its st004 has tunnel rows)."""
     used = {row[0] for row in rows if 0x100 in row[2] and any(f in swap for f in row[1])}
     others = lambda row: (row[0], [0x100 if x >> 8 == 1 else x for x in row[2]])
     out, waiting = [], None
@@ -1545,7 +1605,7 @@ def stadium_scenes(rows, number, swap):
             waiting = [row[0], [swap.get(f, f) for f in row[1]],
                        tuple(0x100 | number if x == 0x100 else x for x in row[2]), row[3], row[4]]
         if waiting and (i + 1 == len(rows) or others(rows[i + 1]) != others(row)):
-            out.append(waiting)
+            out = [r for r in out if 0x100 | number not in r[2] or others(r) != others(waiting)] + [waiting]
             waiting = None
     return out
 
@@ -1570,12 +1630,13 @@ def later_rows(table):
 
 
 def aerial_scenes(rows, number, swap):
-    """The rows with stadium `number` opening on the aerial shot: st002's rows for it whose surroundings
-    `swap` {file name: the stadium's own} has. They take the place of an opening it already had."""
+    """The rows with stadium `number` opening on the aerial shot, and showing it again before kick-off when
+    `swap` {file name: the stadium's own} has that camera: st002's rows for it whose surroundings `swap`
+    has. They take the place of an opening it already had."""
     others = lambda row: (row[0], [0x100 if x >> 8 == 1 else x for x in row[2]])
     out = list(rows)
     for row in rows:
-        if 0x102 in row[2] and any(AERIAL_CAMERA.fullmatch(f) for f in row[1]) and any(
+        if 0x102 in row[2] and any(AERIAL_CAMERA.fullmatch(f) or f in swap and AERIAL_AGAIN.fullmatch(f) for f in row[1]) and any(
                 f in swap and f.startswith(b'ent_obj_stadiumbg_') for f in row[1]):
             new = [row[0], [swap.get(f, f) for f in row[1]],
                    tuple(0x100 | number if x == 0x102 else x for x in row[2]), row[3], row[4]]
@@ -1585,6 +1646,15 @@ def aerial_scenes(rows, number, swap):
 
 
 AERIAL_CAMERA = re.compile(rb'ent_001_aerial_st002_cam_[dn][fr]\.fdc')
+AERIAL_AGAIN = re.compile(rb'ent_020_st002_cam_aerial_[dn]f\.fdc')
+# A pack without a table_ent.bin shows its surroundings in every opening by naming them in the scene for the
+# people on the pitch: (that scene, its camera, this game's cameras for the same shot).
+AROUND_IN_CROWD = (
+    ('ent_001_view_st000_mob.fdc', 'ent_001_view_st000_cam1.fdc', 'ent_001_aerial_st002_cam_{}.fdc'),
+    ('ent_020_order01_st000_mob.fdc', 'ent_020_st000_cam.fdc', 'ent_020_st002_cam_aerial_{}.fdc'),
+)
+AROUND_PACKAGE = re.compile(rb'/fixdemoobj/st\d{3}_bg/')
+AROUND_LIMIT = 24_000_000       # bytes of meshes; the largest surroundings of this game are 21.6 MB
 AROUND_DIR = 'common/demo/fixdemoobj/'
 ITEM_PATH = 36          # of the package in a scene's track of type 5
 
@@ -1605,7 +1675,7 @@ def own_around(files, folder, name, tag, archive, log=print, later=None):
     textures = {}
     loose = {k.rsplit('/', 1)[1]: d for k, d in have.items() if k.startswith(f'{AROUND_DIR}{folder}/') and k.endswith('.ftex')}
     of_stadium = {k.rsplit('/', 1)[1].lower() for k in files if k.startswith(f'Asset/model/bg/{tag}/') and k.lower().endswith('.ftex')}
-    moved, lost, shared = set(), set(), {}
+    moved, lost, kept, renamed, shared = set(), set(), set(), set(), {}
     pack = {k.lower(): d for k, d in files.items() if k.startswith('Asset/model/bg/common/') and k.lower().endswith('.ftex')}
     for _, model in fpk_read(parts[0]):
         for path, file, *_ in (fmdl_textures(model) if model[:4] == b'FMDL' else ()):
@@ -1614,14 +1684,17 @@ def own_around(files, folder, name, tag, archive, log=print, later=None):
             there = re.fullmatch(r'/Assets/pes16/model/bg/(st\d{3})/.*', path)
             if there and low in of_stadium:         # in the stadium's own archive, under an older id
                 moved.add(there[1])
+                kept.add(file)
                 continue
             if path.startswith(SHARED):             # this game's shared folder lacks some of the later games' pictures
                 at = f'asset/{path[len("/Assets/pes16/"):]}#windx11/{stem}.ftex'.lower()
                 shared.setdefault(path, {})[stem] = pack.get(at) or later and later.find(at)
             if f'/{AROUND_DIR[7:]}' not in path:
+                kept.add(file)
                 continue
+            renamed.add(file)
             at = f'{path.replace("/Assets/pes16/", "common/")}#windx11/{stem}.ftex'
-            d = loose.get(low) or later and later.find(at) or at.lower() in archive.files and archive.read(at.lower())
+            d = have.get(at.lower()) or loose.get(low) or later and later.find(at) or at.lower() in archive.files and archive.read(at.lower())
             if not d:
                 lost.add(stem)
                 continue
@@ -1643,14 +1716,29 @@ def own_around(files, folder, name, tag, archive, log=print, later=None):
             d = rename(d, old, f'{tag}_bg')
         for old in sorted(moved - {tag}):
             d = rename(d, f'/model/bg/{old}/', f'/model/bg/{tag}/')
+        for file in sorted(kept - renamed):               # pictures outside the folder have not changed their names
+            if own(file) != file:
+                d = rename(d, own(file), file)
         other[f'{root}{WIN}/{own(name)}{end}'] = d
     drop_enlighten(other, tag, log)
     older_scenes(other, tag, log)
+    key = f'{root}{WIN}/{own(name)}.fpk'
+    models = fpk_read(other[key])
+    new = thin_models([d for _, d in models], AROUND_LIMIT)
+    if any(new):
+        before = len(other[key])
+        other[key] = fpk_write(other[key], [(n, d or old) for (n, old), d in zip(models, new)])
+        log(f'{tag}: surroundings {own(name)}: what looks smallest from the stadium left out, {before / 1e6:.0f} to {len(other[key]) / 1e6:.0f} MB')
     fit_models(other, tag, log, around=True)
     fill_missing_models(other, tag, log, AROUND_DIR + '{}_bg/')
     if lost:
         log(f'{tag}: textures of the surroundings not found: {", ".join(sorted(lost))}')
     return own(name), {**other, **textures}
+
+
+def surrounds(d):
+    """Whether a scene file puts a package of surroundings in place."""
+    return AROUND_PACKAGE.search(bundle_read(d)[0][1]) is not None
 
 
 def own_aerial(files, tag, archive, stock, log=print, later=None):
@@ -1660,10 +1748,8 @@ def own_aerial(files, tag, archive, stock, log=print, later=None):
     have = {k.lower(): d for k, d in files.items()}
     out, swap, packages = {}, {}, {}
     table = have.get(TABLE)
-    if not table:
-        return out, swap
     played = {f for _, names, conditions in later_rows(table) if any(x >> 8 == 1 and x & 255 not in (0, 2) for x in conditions)
-              for f in names}
+              for f in names} if table else set()
 
     def package(path):
         """The path (.xml) to name for a package a scene names, or None when there is none."""
@@ -1679,10 +1765,10 @@ def own_aerial(files, tag, archive, stock, log=print, later=None):
         at = packages[folder, name]
         return at and f'cpk_dat/{AROUND_DIR}{at[0]}/{at[1]}.xml'
 
-    def scene(name, older, keep):
+    def scene(name, older, keep, own=None):
         (_, first), *rest = bundle_read(older)
         tracks = [t for t in map(keep, scene_read(first)) if t]
-        own = name.replace('st002', tag)
+        own = own or name.replace('st002', tag)
         out[SCENE_DIR + own] = bundle_write([(f'cpk_dat/{SCENE_DIR}{own}', scene_write(tracks)), *rest])
         swap[name.encode()] = own.encode()
         return tracks
@@ -1700,6 +1786,22 @@ def own_aerial(files, tag, archive, stock, log=print, later=None):
             continue
         if not scene(name, scene_older(d, stock)[0], around):
             del out[SCENE_DIR + name.replace('st002', tag)], swap[name.encode()]
+    if not table:
+        light = lambda t: t if t[0] != 1 else None
+        for crowd, camera, shot in AROUND_IN_CROWD:
+            d, cam = have.get(SCENE_DIR + crowd), have.get(SCENE_DIR + camera)
+            if not d or not cam or not surrounds(d):
+                continue
+            own_scene = f'ent_obj_stadiumbg_{tag}.fdc'
+            if SCENE_DIR + own_scene not in out and not scene(crowd, scene_older(d, stock)[0], around, own_scene):
+                return {}, {}
+            swap.update({f'ent_obj_stadiumbg_st002_{w}.fdc'.encode(): own_scene.encode() for w in ('df', 'dr', 'nf')})
+            own_camera = shot.format('nf').replace('st002', tag)
+            scene(camera, scene_older(cam, stock, later and later.find)[0], light, own_camera)
+            swap.update({shot.format(w).encode(): own_camera.encode() for w in ('df', 'nf')})
+            for name in (crowd, camera):
+                swap.pop(name.encode(), None)
+        return (out, swap) if any(at and at[0] == f'{tag}_bg' for at in packages.values()) else ({}, {})
     if not any(at and at[0] == f'{tag}_bg' for at in packages.values()):
         return {}, {}
     for weather in ('df', 'nf'):
@@ -1711,11 +1813,49 @@ def own_aerial(files, tag, archive, stock, log=print, later=None):
     return out, swap
 
 
+def stock_case(path):
+    """An archive's path in the spelling packs use."""
+    return re.sub('^asset/', 'Asset/', path.lower()).replace('/#win/', f'/{WIN}/')
+
+
+def base_tag(pack, later):
+    """stNNN of the later game's own stadium that a folder without a model only adds to (Football Life's
+    stadiums/common), or None: as its stadium lists have it, else by the folder's thumbnail."""
+    pack = Path(pack)
+    for table in sorted((Path(later) / 'SiderAddons/content/stadiums').glob('*map_*.txt')):
+        for line in table.read_text(encoding='utf-8', errors='replace').splitlines():
+            row = [x.strip() for x in line.split('#')[0].split(',')]
+            if len(row) > 3 and row[1].isdigit() and row[3].replace('\\', '/').lower() == f'common/{pack.name}'.lower():
+                return f'st{int(row[1]):03d}'
+    tags = {m[1] for f in pack.glob('common/render/thumbnail/stadium/*') if (m := re.match(r'(st\d{3})\.', f.name.lower()))}
+    return tags.pop() if len(tags) == 1 else None
+
+
 class LaterGame:
     """The game a pack was made for (Football Life, PES 2021): supplies the shared files packs rely on."""
     def __init__(self, folder):
-        self.archives = [Archive(p) for p in sorted((Path(folder) / 'Data').glob('*.cpk'))
+        self.folder = Path(folder)
+        self.archives = [Archive(p) for p in sorted((self.folder / 'Data').glob('*.cpk'))
                          if p.name.startswith(('dt12', 'dt30'))]
+
+    def stadium(self, tag):
+        """{path: bytes} of the game's own stadium `tag`: its archive and the loose files that name it."""
+        key, out = f'asset/model/bg/{tag}.cpk', {}
+        own = re.compile(rf'(asset/model/bg/common/ad/#win/ad_{tag}_|common/bg/model/bg/|common/render/).*')
+        ads = 'asset/model/bg/common/ad/sourceimages/'
+        for a in self.archives + [Archive(p) for p in sorted((self.folder / 'Data').glob('dt19*.cpk'))]:
+            for k in sorted(a.files):
+                if tag in k and own.match(k) or k.startswith(ads):
+                    out.setdefault(stock_case(k), a.read(k))
+            if key in a.files and not any(k.startswith(f'Asset/model/bg/{tag}/') for k in out):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = Path(tmp) / f'{tag}.cpk'
+                    p.write_bytes(a.read(key))
+                    inner = Archive(p)
+                    out.update({stock_case(k): inner.read(k) for k in inner.files})
+        if f'Asset/model/bg/{tag}/{WIN}/{tag}.fpk' not in out:
+            raise ValueError(f'the later game has no stadium {tag}')
+        return out
 
     def find(self, path):
         """The file at `path`, or None."""
@@ -1772,7 +1912,9 @@ def own_entrance(files, tag, game, log=print, later=None):
         out[SCENE_DIR + own] = new
         swap[name.encode()] = own.encode()
 
-    for name in sorted(n for n in scenes if '_st000_' in n):
+    aerial = {n for n, d in scenes.items() if surrounds(d)}       # shown by own_aerial or not at all
+    aerial |= {camera for crowd, camera, _ in AROUND_IN_CROWD if crowd in aerial}
+    for name in sorted(n for n in scenes if '_st000_' in n and n not in aerial):
         try:
             convert(name, scenes[name], name.replace('st000', tag))
         except ValueError as e:
@@ -1920,35 +2062,45 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
     """Copy the stadium's own folder, the thumbnail, collision and ad files naming it; leave out
     textures no model or scene names; shrink textures until the stadium fits `budget`."""
     pack, out = Path(pack), Path(out)
-    tag, later = stadium_tag(pack), later and LaterGame(later)
+    base = later and not any(pack.glob('Asset/model/bg/st*/#Win')) and base_tag(pack, later)
+    tag, later = base or stadium_tag(pack), later and LaterGame(later)
     first_tag = tag
-    files = {f.relative_to(pack).as_posix(): f.read_bytes() for f in sorted(pack.rglob('*'))
+    files = later.stadium(tag) if base else {}
+    if base:
+        log(f'{tag}: stadium from the later game itself, with the files of {pack.name}')
+    files |= {f.relative_to(pack).as_posix(): f.read_bytes() for f in sorted(pack.rglob('*'))
              if f.is_file() and f.relative_to(pack).parts[0].lower() != 'addon'}
     if stadium_id and f'st{stadium_id:03d}' != tag:
         files = change_id(files, tag, f'st{stadium_id:03d}')
         log(f'{tag}: id changed to st{stadium_id:03d}')
         tag = f'st{stadium_id:03d}'
+    for k in [k for k in files if k.lower().startswith(f'asset/model/bg/{tag}/#win/pitch_')]:     # a second one, Wembley
+        del files[k]
     place_banners(files, tag, log)
     borrowed = own_paths(files, tag, log) if game else []
     later_light = re.compile(r'/light_st\d+_a[fr]\.fpkd?$')
     names = b''.join(d.lower() for k, d in files.items() if k.lower().endswith(('.fpk', '.fpkd')) and not later_light.search(k))
+    texts = b'\n'.join(sorted(set(re.findall(rb'[ -~]{4,}', names))))    # the readable parts: far less to search
+    named = lambda n: n in (texts if re.fullmatch(rb'[ -~]{4,}', n) else names)
     textures, other, dropped, mipped = {}, {}, 0, 0
     for rel, d in files.items():
         if not rel.startswith(f'Asset/model/bg/{tag}/') or later_light.search(rel):
             continue
         if rel.lower().endswith('.ftex'):
-            if rel.rsplit('/', 1)[1][:-5].lower().encode() not in names:
+            if not named(rel.rsplit('/', 1)[1][:-5].lower().encode()):
                 dropped += 1
                 continue
             if ftex_info(d)[0] in FTEX_DATA:
                 continue
-            textures[rel] = normalise(d)
-            if not ONE_MIP.search(rel.rsplit('/', 1)[1].lower()):
-                new = add_mips(textures[rel])
-                mipped += new is not textures[rel]
-                textures[rel] = new
+            textures[rel] = d
         else:
             other[rel] = d
+    for rel, d in zip(list(textures), normalise_all(list(textures.values()))):
+        textures[rel] = d
+        if not ONE_MIP.search(rel.rsplit('/', 1)[1].lower()):
+            new = add_mips(d)
+            mipped += new is not d
+            textures[rel] = new
     if game:
         with tempfile.TemporaryDirectory() as tmp:
             grass = pack_grass(other, tag) if 'pitch' in replace else []

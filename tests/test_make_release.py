@@ -36,6 +36,30 @@ class AddPythonTests(unittest.TestCase):
                 mr.add_python(embed, Path(tmp) / "python")
 
 
+class AddPillowTests(unittest.TestCase):
+    def test_only_the_wheel_for_the_bundled_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "python"
+            dest.mkdir()
+            (dest / "python314._pth").write_text(".", encoding="utf-8")
+            good, other = (Path(tmp) / f"pillow-13.0.0-cp{v}-cp{v}-win_amd64.whl" for v in (314, 315))
+            for path in (good, other):
+                with zipfile.ZipFile(path, "w") as z:
+                    z.writestr("PIL/Image.py", "x")
+            with self.assertRaises(SystemExit):
+                mr.add_pillow(other, dest)
+            self.assertFalse((dest / "PIL").exists())
+            mr.add_pillow(good, dest)
+            self.assertTrue((dest / "PIL" / "Image.py").is_file())
+
+    def test_every_script_the_converter_imports_is_shipped(self):
+        for script in mr.SCRIPTS:
+            text = (ROOT / "scripts" / script).read_text(encoding="utf-8")
+            for other in (ROOT / "scripts").glob("*.py"):
+                if f"import {other.stem}" in text or f"from {other.stem} import" in text:
+                    self.assertIn(other.name, mr.SCRIPTS)
+
+
 class Fsr4AssetTests(unittest.TestCase):
     def folder(self, tmp, names):
         src = Path(tmp) / "fsr4_shaders"

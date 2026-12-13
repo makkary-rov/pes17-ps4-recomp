@@ -8,12 +8,14 @@
  * settings file and prepares the game once: three Python 3 scripts (scripts/) turn the game folder
  * into the files the loader needs, in game-data/ next to the launcher, logged in
  * game-data/prepare.log. Play starts the game with that folder (it prepares first if that has not
- * been done) and closes the launcher. Settings opens pes17settings.exe. Exit closes the launcher.
+ * been done) and closes the launcher. New stadium packs in Sidest/stadiums that were made for a later
+ * game are converted first (scripts/sidest_stadiums.py), each once; closing the launcher stops that. Settings opens pes17settings.exe. Exit closes the launcher.
  * The programs find their runtime libraries (SDL3 and the rest) next to them or on PATH. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include "launcher_game.h"
@@ -28,6 +30,8 @@
 #define TILE_H 170
 #define WM_PREPARE_STEP (WM_APP + 1)
 #define WM_PREPARE_DONE (WM_APP + 2)
+#define WM_CONVERT_LINE (WM_APP + 3) /* lParam: a malloc'ed line of the converter's output */
+#define WM_CONVERT_DONE (WM_APP + 4)
 
 enum { TILE_INSTALL, TILE_PLAY, TILE_SETTINGS, TILE_EXIT };
 static const wchar_t *kTileNames[TILE_COUNT] = {L"INSTALL", L"PLAY", L"SETTINGS", L"EXIT"};
@@ -43,6 +47,10 @@ static wchar_t g_exe_dir[MAX_PATH];
 static volatile LONG g_busy, g_step;  /* preparation running, and its current step */
 static int g_play_after;              /* start the game when the preparation finishes */
 static wchar_t g_fail_text[700];
+static volatile LONG g_converting;    /* new stadiums are being converted (g_busy is set as well) */
+static PesConvertState g_convert;     /* only the window's thread uses it */
+static wchar_t g_convert_cmd[8192];
+static HANDLE g_convert_process;
 
 /* ---- helpers ------------------------------------------------------------------------------- */
 static void Narrow(const wchar_t *wide, char *out, size_t cap, int slashes) {
@@ -149,7 +157,14 @@ static void Paint(HWND hwnd) {
         Widen(PesLauncherStepName(step), name, 80);
         swprintf(status, 200, L"Preparing the game, step %d of %d: %ls. This runs once and can take a few minutes.",
                  step + 1, PES_LAUNCHER_STEPS, name);
-        RECT r = {300, 100, CLIENT_W - 30, 136};
+        if (g_converting) {
+            wchar_t stadium[130];
+            if (!Widen(g_convert.name, stadium, 130)) stadium[0] = 0;
+            if (!g_convert.at) wcscpy(status, L"Looking for new stadiums...");
+            else swprintf(status, 200, L"Converting new stadiums, %d of %d: %.60ls. This runs once for each; then the game starts.",
+                          g_convert.at, g_convert.total, stadium);
+        }
+        RECT r = {300, 92, CLIENT_W - 30, 138};
         DrawText2(dc, status, g_note_font, RGB(235, 205, 120), r, DT_RIGHT | DT_WORDBREAK);
     }
 
@@ -328,7 +343,100 @@ static void StartPrepare(HWND hwnd, int play_after) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+/* ---- converting new stadiums --------------------------------------------------------------- */
+/* Runs g_convert_cmd and posts each line it prints to the window, then WM_CONVERT_DONE. */
+static DWORD WINAPI ConvertThread(LPVOID param) {
+    HWND hwnd = (HWND)param;
+    const wchar_t *python = FindPython();
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+    HANDLE in = NULL, out = NULL;
+    int ok = 0;
+    if (python && CreatePipe(&in, &out, &sa, 0)) {
+        SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0);
+        wchar_t cmd[8192 + MAX_PATH], dir[MAX_PATH * 2];
+        swprintf(cmd, 8192 + MAX_PATH, L"%ls%ls", python, g_convert_cmd);
+        Widen(g_root, dir, MAX_PATH * 2);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = si.hStdError = out;
+        si.hStdInput = INVALID_HANDLE_VALUE;
+        const int started = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, NULL, dir, &si, &pi);
+        CloseHandle(out);
+        if (started) {
+            CloseHandle(pi.hThread);
+            InterlockedExchangePointer(&g_convert_process, pi.hProcess);
+            char line[1024], buf[512];
+            size_t n = 0;
+            for (DWORD got; ReadFile(in, buf, sizeof(buf), &got, NULL) && got;) {
+                for (DWORD i = 0; i < got; ++i) {
+                    if (buf[i] != '\n') {
+                        if (buf[i] != '\r' && n + 1 < sizeof(line)) line[n++] = buf[i];
+                        continue;
+                    }
+                    line[n] = 0;
+                    n = 0;
+                    char *copy = _strdup(line);
+                    if (copy && !PostMessageW(hwnd, WM_CONVERT_LINE, 0, (LPARAM)copy)) free(copy);
+                }
+            }
+            DWORD code = 1;
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            ok = GetExitCodeProcess(pi.hProcess, &code) && code == 0;
+            InterlockedExchangePointer(&g_convert_process, NULL);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(in);
+    }
+    PostMessageW(hwnd, WM_CONVERT_DONE, ok, 0);
+    return 0;
+}
+
+/* Starts the conversion. Returns 0 when there is nothing to look at: Sidest is off or has no stadiums
+ * folder, or the converter is not there. */
+static int StartConvert(HWND hwnd) {
+    char sidest[MAX_PATH * 3], value[1024], args[4096];
+    const char *off = getenv("PES_SIDEST");
+    if (off && off[0] == '0') return 0;
+    if (!(off && off[0] == '1') && PesIniLoadValue(PesConfigPath(), "sidest", value, sizeof(value)) && value[0] == '0') return 0;
+    wchar_t wide[MAX_PATH * 2], probe[MAX_PATH * 2 + 40];
+    const DWORD env = GetEnvironmentVariableW(L"PES_SIDEST_DIR", wide, MAX_PATH * 2);
+    if (!env || env >= MAX_PATH * 2) swprintf(wide, MAX_PATH * 2, L"%ls\\Sidest", g_exe_dir);
+    swprintf(probe, MAX_PATH * 2 + 40, L"%ls\\stadiums", wide);
+    if (!FileExistsW(probe)) return 0;
+    Narrow(wide, sidest, sizeof(sidest), 1);
+    Widen(g_root, wide, MAX_PATH * 2);
+    swprintf(probe, MAX_PATH * 2 + 40, L"%ls\\scripts\\sidest_stadiums.py", wide);
+    if (!FileExistsW(probe)) return 0;
+    if (!PesIniLoadValue(PesConfigPath(), "later_game", value, sizeof(value))) value[0] = 0;
+    if (!PesLauncherConvertArgs(args, sizeof(args), g_root, sidest, g_game_dir, value) || !Widen(args, g_convert_cmd, 8192)) return 0;
+    memset(&g_convert, 0, sizeof(g_convert));
+    InterlockedExchange(&g_converting, 1);
+    InterlockedExchange(&g_busy, 1);
+    HANDLE t = CreateThread(NULL, 0, ConvertThread, hwnd, 0, NULL);
+    if (!t) {
+        InterlockedExchange(&g_converting, 0);
+        InterlockedExchange(&g_busy, 0);
+        return 0;
+    }
+    CloseHandle(t);
+    InvalidateRect(hwnd, NULL, FALSE);
+    return 1;
+}
+
 /* ---- the four tiles ------------------------------------------------------------------------ */
+static void StartGame(HWND hwnd) {
+    char args[4096];
+    if (!PesLauncherPlayArgs(args, sizeof(args), g_data_dir, g_game_dir)) {
+        MessageBoxW(hwnd, L"The prepared game files are incomplete. Use Install again to prepare them.", L"Play",
+                    MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (Start(hwnd, L"pes17recomp.exe", args)) DestroyWindow(hwnd);
+}
+
 static void Play(HWND hwnd) {
     if (!PlayReady()) {
         MessageBoxW(hwnd, L"Choose the game folder first (Install).", L"Play", MB_OK | MB_ICONINFORMATION);
@@ -339,13 +447,7 @@ static void Play(HWND hwnd) {
                         L"Play", MB_YESNO | MB_ICONQUESTION) == IDYES) StartPrepare(hwnd, 1);
         return;
     }
-    char args[4096];
-    if (!PesLauncherPlayArgs(args, sizeof(args), g_data_dir, g_game_dir)) {
-        MessageBoxW(hwnd, L"The prepared game files are incomplete. Use Install again to prepare them.", L"Play",
-                    MB_OK | MB_ICONERROR);
-        return;
-    }
-    if (Start(hwnd, L"pes17recomp.exe", args)) DestroyWindow(hwnd);
+    if (!StartConvert(hwnd)) StartGame(hwnd);
 }
 
 static void Install(HWND hwnd) {
@@ -409,7 +511,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MessageBoxW(hwnd, L"The game is ready. Press Play.", L"Install", MB_OK | MB_ICONINFORMATION);
         }
         return 0;
+    case WM_CONVERT_LINE:
+        PesLauncherConvertLine(&g_convert, (const char *)lp);
+        free((void *)lp);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_CONVERT_DONE:
+        InterlockedExchange(&g_converting, 0);
+        InterlockedExchange(&g_busy, 0);
+        InvalidateRect(hwnd, NULL, FALSE);
+        /* Told once, after a conversion: a pack that failed before is not tried again. */
+        if (!wp || (g_convert.at && g_convert.report[0])) {
+            wchar_t report[1500], text[1800];
+            if (!Widen(g_convert.report, report, 1500)) report[0] = 0;
+            swprintf(text, 1800, L"%ls\n\n%ls\nThe details are in Sidest\\_converted\\convert.log. The game starts now.",
+                     !wp ? L"New stadiums could not be converted. Those already converted still work."
+                     : g_convert.failed ? L"Some stadiums could not be converted and are left out:"
+                                        : L"The new stadiums are ready. Please note:",
+                     report);
+            MessageBoxW(hwnd, text, L"Stadiums", MB_OK | MB_ICONINFORMATION);
+        }
+        StartGame(hwnd);
+        return 0;
     case WM_CLOSE:
+        if (g_converting) {
+            if (MessageBoxW(hwnd, L"Stop converting new stadiums? Those already finished are kept, and the rest is done next time.",
+                            L"Launcher", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+            if (g_converting) {
+                HANDLE process = InterlockedCompareExchangePointer(&g_convert_process, NULL, NULL);
+                if (process) TerminateProcess(process, 1);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
         if (g_busy) {
             MessageBoxW(hwnd, L"The game is being prepared. Please wait until it has finished.", L"Launcher",
                         MB_OK | MB_ICONINFORMATION);

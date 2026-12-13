@@ -202,17 +202,25 @@ class FontTests(unittest.TestCase):
             self.assertEqual(centre[0], d * 20)
             self.assertEqual(out[(d * 24) * dw][3], 0)
 
-    def test_name_sheet_fills_14_and_13_cells(self):
+    def test_name_sheet_puts_letters_in_their_places(self):
+        """JORDI ALBA was unreadable: the letters stood in even cells, which the game does not have."""
         w, h = 280, 40
         img = solid(w, h, (0, 0, 0, 0))
         for r, n in ((0, 14), (1, 13)):
             for c in range(n):
-                rect(img, w, c * 20 + 4, r * 20 + 4, c * 20 + 14, r * 20 + 14, (c, r, 0, 255))
-        out, dw, dh = k.name_sheet(img, w, h, dw=56, dh=16, body=4, top_pad=2)
-        for r, n in ((0, 14), (1, 13)):
-            for c in range(n):
-                p = out[(r * 8 + 3) * dw + c * 4 + 2]
-                self.assertEqual((p[0], p[1], p[3]), (c, r, 255))
+                rect(img, w, c * 20 + 4, r * 20 + 4, c * 20 + 14, r * 20 + 14, (10 * c + 5, r, 0, 255))
+        rect(img, w, 2 * 20 + 4, 20 + 14, 2 * 20 + 14, 20 + 19, (25, 1, 0, 255))       # the tail of the Q
+        out, dw, dh = k.name_sheet(img, w, h)
+
+        def columns(r, c):
+            return [x for x in range(dw) if any(out[y * dw + x][3] and out[y * dw + x][0] // 10 == c for y in range(r * 64, r * 64 + 64))]
+        for r, middles in ((0, {0: 22, 1: 62, 8: 310, 9: 336.5, 13: 488}), (1, {0: 22, 8: 344, 12: 496.5})):
+            for c, middle in middles.items():
+                found = columns(r, c)
+                self.assertAlmostEqual((found[0] + found[-1] + 1) / 2, middle, delta=.6)
+        self.assertEqual(len(columns(0, 8)), 16)                                            # an I has less room than an M
+        self.assertEqual(out[(64 + 63) * dw + 102][3], 0)                                   # the whole Q is in its row
+        self.assertEqual(out[(64 + 61) * dw + 102][0] // 10, 2)
 
     def test_convert_font_checks_sizes(self):
         sheet = ftex(4, 8, 4, [bytes(32)])
@@ -246,6 +254,41 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(k.team_spec('700:383'), (700, 383))
 
 
+class SeamMap(unittest.TestCase):
+    """The old kit's seams showed on the new one, as this game's _srm was kept."""
+    CLOTH, SEAM = 0x8F20, 0x4C40            # R 139 G 230 and R 74 G 137
+
+    def colours(self, *block):
+        new = k.mip_bytes(k.convert_srm(ftex(2, 4, 4, [struct.pack('<2HI', *block)])), 0)
+        a, b, index = struct.unpack('<2HI', new)
+        row = {0: k.c565(a), 1: k.c565(b)}
+        return a > b, [row.get(index >> 2 * i & 3) for i in range(4)]
+
+    def near(self, got, want):
+        self.assertTrue(all(abs(x - y) <= 8 for x, y in zip(got, want)), (got, want))
+
+    def test_cloth_and_seam(self):
+        for block in ((self.CLOTH, self.SEAM, 0b0100), (self.SEAM, self.CLOTH, 0b0001)):
+            four, (first, second, _, _) = self.colours(*block)
+            self.assertEqual(four, block[0] > block[1])
+            self.near(first, (178, 93, 0))
+            self.near(second, (49, 220, 0))
+
+    def test_one_colour(self):
+        self.near(self.colours(self.SEAM, self.SEAM, 0)[1][0], (49, 220, 0))
+        _, points = self.colours(0x0000, 0x0020, 0xFF)      # two that become one: no transparent point
+        self.assertNotIn(None, points)
+
+    def test_order_of_the_colours_is_kept(self):
+        four, (first, second, _, _) = self.colours(0x8F20, 0x8F00, 0b0100)
+        self.near(first, (178, 93, 0))
+        self.near(second, (178, 93, 0))
+
+    def test_unknown_format(self):
+        with self.assertRaisesRegex(ValueError, 'format 0'):
+            k.convert_srm(ftex(0, 4, 4, [bytes(64)]))
+
+
 class ConvertTests(unittest.TestCase):
     def setUp(self):
         T, D = k.TEX_DIR, k.TEAM_DIR
@@ -260,6 +303,7 @@ class ConvertTests(unittest.TestCase):
             f'{D}/108/108_DEF_1st_realUni.bin': bytes(fl_def),
             f'{D}/108/108_DEF_4th_realUni.bin': bytes(fl_def),
             f'{T}/u0108p1.ftex': ftex(4, 8, 8, [kit]),
+            f'{T}/u0108p1_srm.ftex': ftex(2, 4, 4, [struct.pack('<2HI', 0x8F20, 0x4C40, 0xE4)]),
             f'{T}/EPL_whi_back.ftex': ftex(4, 40, 4, [k.bc3_encode(img, 40, 4)]),
             f'{T}/u0108p1_Leg.ftex': ftex(4, 40, 4, [k.bc3_encode(img, 40, 4)]),
         })], later=True)
@@ -282,7 +326,7 @@ class ConvertTests(unittest.TestCase):
             files = k.convert(self.fl, self.game, [(108, 108)], out, log.append)
             rel = sorted(str(p.relative_to(out)).replace('\\', '/') for p in files)
             T = k.TEX_DIR
-            self.assertEqual(rel, sorted([k.BUNDLE, f'{T}/u0108p1.ftex', f'{T}/u0108p1_back.ftex',
+            self.assertEqual(rel, sorted([k.BUNDLE, f'{T}/u0108p1.ftex', f'@{k.ADD_ARCHIVE}/{T}/u0108p1_srm.ftex', f'{T}/u0108p1_back.ftex',
                                           f'@{k.ADD_ARCHIVE}/{T}/u0108p1_leg.ftex']))
             raw = k.wesys_unpack((out / k.BUNDLE).read_bytes())
             self.assertEqual((out / k.BUNDLE).read_bytes()[:3], b'\x05\x10\xd1')
@@ -294,6 +338,19 @@ class ConvertTests(unittest.TestCase):
             # A second run adds to the bundle already in the mod folder.
             k.convert(self.fl, self.game, [(108, 108)], out, log.append)
             self.assertEqual(k.wesys_unpack((out / k.BUNDLE).read_bytes()), raw)
+
+    def test_collar_only_the_later_game_has(self):
+        self.fl.archives.append(FakeArchive('dt35', {f'{k.MODEL_DIR}/collar_129.fmdl': b''}))
+        made = []
+
+        def collars(fl, game, numbers, log):
+            made.append(set(numbers))
+            return {'Asset/collar_129.fmdl': b'model'}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(k.FONT_LAYOUT, self.layout), patch('fl_collar.extra_collars', collars):
+            k.convert(self.fl, self.game, [(108, 108)], tmp, lambda s: None)
+            b = k.wesys_unpack((Path(tmp) / k.BUNDLE).read_bytes())[20:140]
+            self.assertEqual((b[0x14], b[0x15], made), (129, 129, [{129}]))
+            self.assertEqual((Path(tmp) / f'@{k.ADD_ARCHIVE}/Asset/collar_129.fmdl').read_bytes(), b'model')
 
     def test_team_without_licensed_kit_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:

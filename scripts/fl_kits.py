@@ -9,6 +9,7 @@ the output is for the player's own use, never for this repository.
 Example: python3 -I scripts/fl_kits.py --fl "D:/Football Life 26" --game D:/pes17/CUSA04957
          --team 108 --out "Sidest/kits/FL kits"
 A team is "ID" (same id in both games) or "FLID:ID". Several --team options build one mod; the
+--collars adds all of Football Life's extra collars (117 to 138). The
 bundle is shared, so all converted teams must be in the same mod folder (a second run adds to it).
 """
 import argparse
@@ -241,9 +242,12 @@ def alpha_block(vals):
     if a0 == a1:
         return bytes((a0, a1)) + bytes(6)
     pal = [a0, a1] + [((6 - k) * a0 + (k + 1) * a1) // 7 for k in range(6)]
-    bits = 0
+    bits, nearest = 0, {}
     for k, v in enumerate(vals):
-        bits |= min(range(8), key=lambda i: abs(pal[i] - v)) << (3 * k)
+        if v not in nearest:
+            off = [abs(p - v) for p in pal]
+            nearest[v] = off.index(min(off))
+        bits |= nearest[v] << (3 * k)
     return bytes((a0, a1)) + bits.to_bytes(6, 'little')
 
 
@@ -256,9 +260,15 @@ def bc3_block(px):
         c0, c1 = c1, c0
     bits = 0
     if c0 != c1:
-        pal = _colour_palette(c0, c1, True)
+        (r0, g0, b0), (r1, g1, b1), (r2, g2, b2), (r3, g3, b3) = _colour_palette(c0, c1, True)
+        nearest = {}
         for k, p in enumerate(px):
-            bits |= min(range(4), key=lambda i: sum((pal[i][j] - p[j]) ** 2 for j in range(3))) << (2 * k)
+            if p not in nearest:
+                r, g, b, _ = p
+                off = ((r0 - r) ** 2 + (g0 - g) ** 2 + (b0 - b) ** 2, (r1 - r) ** 2 + (g1 - g) ** 2 + (b1 - b) ** 2,
+                       (r2 - r) ** 2 + (g2 - g) ** 2 + (b2 - b) ** 2, (r3 - r) ** 2 + (g3 - g) ** 2 + (b3 - b) ** 2)
+                nearest[p] = off.index(min(off))
+            bits |= nearest[p] << (2 * k)
     return out + struct.pack('<HHI', c0, c1, bits)
 
 
@@ -383,20 +393,29 @@ def digit_sheet(img, sw, sh, cw, ch, glyph_h, glyph_w):
     return dst, dw, dh
 
 
+# The middle of each letter on a 512 px wide name sheet and how far it may reach to either side: the same on all
+# sheets of both games (measured), and where the game cuts the letters. They are not evenly spaced.
+LETTERS = (((22, 18), (62, 14), (100, 16), (140, 15), (177, 13), (209, 13), (244, 16), (282, 14), (310, 8), (336.5, 12.5), (371, 15),
+            (406, 14), (446, 18), (488, 16)),                                                                          # A to N
+           ((22, 18), (62, 14), (102, 17), (144, 16), (182, 14), (220, 15), (258, 14), (297, 16), (344, 20), (388, 16), (428, 16),
+            (468, 14), (496.5, 6)))                                                                                    # O to Z and .
+
+
 def name_sheet(img, sw, sh, dw=512, dh=128, body=50, top_pad=5):
-    """Football Life letters (A-N / O-Z.) to this game's 512x128 sheet: 14 cells a row, letters
-    `body` px high starting `top_pad` px below the top of each 64 px row."""
-    cell, row_h = dw / 14, dh // 2
+    """Football Life letters (A-N / O-Z.) to this game's 512x128 sheet: each letter in its
+    place, `body` px high starting `top_pad` px below the top of each 64 px row."""
+    row_h = dh // 2
     dst = [(0, 0, 0, 0)] * (dw * dh)
     tops = [row_extent(img, sw, 0, sw, r * sh // 2, (r + 1) * sh // 2)[0] for r in range(2)]
     s = body / (row_extent(img, sw, 0, sw, 0, sh // 2)[1] - tops[0])
-    for r, want in enumerate((14, 13)):
-        for c, (a, b) in enumerate(column_runs(img, sw, r * sh // 2, (r + 1) * sh // 2, want)):
-            sx = min(s, (cell - 2) / (b - a))
-            gw = max(1, round((b - a) * sx))
-            glyph = resample(img, sw, sh, (a, tops[r] - top_pad / s, b, tops[r] + (row_h - top_pad) / s), gw, row_h)
-            _paste(dst, dw, glyph, gw, row_h, int(c * cell + (cell - gw) / 2), r * row_h,
-                   (int(c * cell), r * row_h, int((c + 1) * cell), (r + 1) * row_h))
+    for r, places in enumerate(LETTERS):
+        runs = column_runs(img, sw, r * sh // 2, (r + 1) * sh // 2, len(places))
+        for (a, b), (middle, reach) in zip(runs, places):
+            bottom = row_extent(img, sw, a, b, r * sh // 2, (r + 1) * sh // 2)[1]           # lower for a Q
+            gw = max(1, round(min(s * (b - a), 2 * reach * dw / 512)))
+            gh = max(1, round(min(s * (bottom - tops[r]), row_h - top_pad - 1)))
+            glyph = resample(img, sw, sh, (a, tops[r], b, bottom), gw, gh)
+            _paste(dst, dw, glyph, gw, gh, round(middle * dw / 512 - gw / 2), r * row_h + top_pad, (0, r * row_h, dw, (r + 1) * row_h))
     return dst, dw, dh
 
 
@@ -456,6 +475,40 @@ def merge_definition(fl, ps, collars, pants, log):
 
 
 # ---- conversion -------------------------------------------------------------------------------
+CLOTH, SEAM = (139, 178, 93), (74, 49, 220)     # red there, red and green here (the same on every kit checked)
+
+
+def _srm_colour(c):
+    share = min(1, max(0, (CLOTH[0] - c565(c)[0]) / (CLOTH[0] - SEAM[0])))
+    red, green = (round(a + share * (b - a)) for a, b in zip(CLOTH[1:], SEAM[1:]))
+    return (red * 31 + 127) // 255 << 11 | (green * 63 + 127) // 255 << 5
+
+
+def convert_srm(d):
+    """Football Life's _srm (how cloth, seams and armband shine) in this game's values."""
+    from fl_stadium import write_ftex                       # which imports this module
+    fmt = ftex_info(d)[0]
+    if fmt not in (2, 4):
+        raise ValueError(f'a _srm of format {fmt}')
+    size, at, mips, known = (8, 0, [], {}) if fmt == 2 else (16, 8, [], {})
+    for level in range(ftex_info(d)[3]):
+        data = bytearray(mip_bytes(d, level))
+        for o in range(at, len(data), size):
+            block = bytes(data[o:o + 8])
+            if block not in known:
+                a, b, index = struct.unpack('<2HI', block)
+                new, other = _srm_colour(a), _srm_colour(b)
+                if new == other:
+                    index = 0
+                elif (a > b) != (new > other):              # the order of the two says how the block is read
+                    new, other = other, new
+                    index ^= 0x55555555 if a > b else ~(index >> 1) & 0x55555555
+                known[block] = struct.pack('<2HI', new, other, index)
+            data[o:o + 8] = known[block]
+        mips.append(bytes(data))
+    return write_ftex(d, mips)
+
+
 def team_spec(s):
     m = re.fullmatch(r'(\d+)(?::(\d+))?', s)
     if not m:
@@ -468,13 +521,15 @@ def model_ids(store, name):
             for m in [re.fullmatch(re.escape(MODEL_DIR.lower()) + '/' + name + r'_(\d+)\.fmdl', k)] if m}
 
 
-def convert(fl, game, teams, out, log=print):
+def convert(fl, game, teams, out, log=print, all_collars=False):
     out = Path(out)
     bundle_path = out / BUNDLE
     bundle_src = bundle_path.read_bytes() if bundle_path.exists() else game.read(BUNDLE)
     raw = bytearray(wesys_unpack(bundle_src))
     entries = bundle_entries(raw)
     collars, pants = model_ids(game, 'collar'), model_ids(game, 'pants')
+    added = model_ids(fl, 'collar') - collars
+    used = set(added) if all_collars else set()
     fonts_done = {}
     written = []
 
@@ -501,10 +556,16 @@ def convert(fl, game, teams, out, log=print):
             if len(fl_def) != 120 or size != 120:
                 raise ValueError(f'{entry}: not a 120-byte licensed definition')
             log(f'{entry} (Football Life {fl_id} {kind})')
-            b = bytearray(merge_definition(fl_def, ps_def, collars, pants, log))
+            b = bytearray(merge_definition(fl_def, ps_def, collars | added, pants, log))
+            used |= {b[0x14], b[0x15]} & added
             kit = slot(ps_def, 'kit')
             set_slot(b, 'kit', kit)
             write(f'{TEX_DIR}/{kit}.ftex', remask(fl.read(f'{TEX_DIR}/{slot(fl_def, "kit")}.ftex')), False)
+            srm = f'{TEX_DIR}/{slot(fl_def, "kit")}_srm.ftex'
+            if fl.find(srm):
+                write(f'{TEX_DIR}/{kit}_srm.ftex', convert_srm(fl.read(srm)), game.find(f'{TEX_DIR}/{kit}_srm.ftex') is None)
+            else:
+                log(f'  {kit}: no _srm there; this game keeps its own, with the seams of its shirt')
             for part in ('back', 'chest', 'leg', 'name'):
                 src = slot(fl_def, part)
                 if not src:
@@ -524,7 +585,12 @@ def convert(fl, game, teams, out, log=print):
                 write(f'{TEX_DIR}/{dst}.ftex', fonts_done[part][src.lower()], not exists)
                 set_slot(b, part, dst)
             raw[off:off + size] = b
-    write(BUNDLE, wesys_pack(bundle_src, bytes(raw)), False)
+    if used:
+        from fl_collar import extra_collars
+        for rel, data in extra_collars(fl, game, used, log).items():
+            write(rel, data, True)
+    if teams:
+        write(BUNDLE, wesys_pack(bundle_src, bytes(raw)), False)
     return written
 
 
@@ -554,11 +620,14 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--fl', required=True, help='Football Life folder (holds Data and download)')
     p.add_argument('--game', required=True, help='this game\'s folder (holds dt00_ps4.cpk)')
-    p.add_argument('--team', required=True, action='append', type=team_spec, help='ID or FLID:ID')
+    p.add_argument('--team', action='append', default=[], type=team_spec, help='ID or FLID:ID')
+    p.add_argument('--collars', action='store_true', help='add every collar this game lacks, not only those the teams wear')
     p.add_argument('--out', required=True, help='mod folder, e.g. Sidest/kits/"FL kits"')
     a = p.parse_args(argv)
+    if not a.team and not a.collars:
+        p.error('give --team or --collars')
     fl, game = open_stores(a.fl, a.game)
-    files = convert(fl, game, a.team, a.out)
+    files = convert(fl, game, a.team, a.out, all_collars=a.collars)
     print(f'{len(files)} file(s) written to {a.out}')
 
 

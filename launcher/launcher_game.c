@@ -143,3 +143,35 @@ int PesLauncherPlayArgs(char *out, size_t cap, const char *data_dir, const char 
     if (!ok) out[0] = '\0';
     return ok;
 }
+
+int PesLauncherConvertArgs(char *out, size_t cap, const char *root, const char *sidest_dir, const char *game_dir,
+                           const char *later_game) {
+    if (!out || cap == 0 || !root || !sidest_dir || !sidest_dir[0] || !game_dir || !game_dir[0]) return 0;
+    out[0] = '\0';
+    size_t len = 0;
+    char path[2048];
+    snprintf(path, sizeof(path), "%s/scripts/sidest_stadiums.py", root);
+    int ok = AppendQuoted(out, cap, &len, path) && AppendQuoted(out, cap, &len, sidest_dir) &&
+             Append(out, cap, &len, " --game") && AppendQuoted(out, cap, &len, game_dir);
+    if (ok && later_game && later_game[0]) ok = Append(out, cap, &len, " --later-game") && AppendQuoted(out, cap, &len, later_game);
+    if (!ok) out[0] = '\0';
+    return ok;
+}
+
+void PesLauncherConvertLine(PesConvertState *state, const char *line) {
+    int at = 0, total = 0, used = 0;
+    if (sscanf(line, "start %d %d %n", &at, &total, &used) == 2 && used > 0) {
+        state->at = at;
+        state->total = total;
+        snprintf(state->name, sizeof(state->name), "%s", line + used);
+        return;
+    }
+    const int failed = strncmp(line, "failed ", 7) == 0;
+    if (!failed && strncmp(line, "note ", 5) != 0) return;
+    state->failed += failed;
+    size_t len = strlen(state->report);
+    const char *text = line + (failed ? 7 : 5);
+    if (len + strlen(text) + 2 > sizeof(state->report)) return;
+    Append(state->report, sizeof(state->report), &len, text);
+    Append(state->report, sizeof(state->report), &len, "\n");
+}

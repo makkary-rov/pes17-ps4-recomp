@@ -5,7 +5,11 @@ bundled Python (so nobody has to install Python or MSYS2), the licence texts and
 Run in the MSYS2 CLANG64 shell after ./build.sh, with the embeddable Python package from python.org
 (python-3.x.y-embed-amd64.zip, downloaded by the person who makes the release):
 
-    python scripts/make_release.py --python-embed <python-embed-amd64.zip> [--version 0.2.0] [--out dist]
+    python scripts/make_release.py --python-embed <python-embed-amd64.zip> --pillow-wheel <pillow-*.whl>
+        [--version 0.2.0] [--out dist]
+
+The Pillow wheel (pillow-x.y.z-cp3NN-cp3NN-win_amd64.whl from pypi.org, for the same Python 3.NN) reads
+and writes the pictures of stadium packs that the launcher converts.
 
 The zip holds no game files. Players still need their own copy of the game. The bundled DLLs come
 from the MSYS2 packages the programs were built with; their licences are listed in NOTICE-RELEASE.txt.
@@ -22,7 +26,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = ("pes17launcher.exe", "pes17settings.exe", "pes17recomp.exe")
-SCRIPTS = ("prepare.py", "content_profile.py", "link_modules.py", "link_libc.py", "title_config.py")
+SCRIPTS = ("prepare.py", "content_profile.py", "link_modules.py", "link_libc.py", "title_config.py",
+           "sidest_stadiums.py", "fl_stadium.py", "fl_scene.py", "fl_thin.py", "fl_kits.py",
+           "fl_collar.py")      # converting stadium packs
 DOCS = ("LICENSE", "NOTICE", "README.md", "LEGAL.md", "CREDITS.md", "pes17recomp.ini.example")
 DLL_RE = re.compile(r"DLL Name:\s*(\S+)", re.I)
 
@@ -51,10 +57,12 @@ Licences
   No NVIDIA DLSS file is included. DLSS works only with an nvngx_dlss.dll the player puts next to
   pes17recomp.exe; that file stays under NVIDIA's own licence and is not part of this release.
   python\\ is the embeddable Python from python.org, under the Python Software Foundation licence
-  (python\\LICENSE.txt). It is used only for the one-time preparation of the game.
+  (python\\LICENSE.txt). It prepares the game once and converts stadium packs. python\\PIL is Pillow, under
+  the MIT-CMU licence (python\\pillow-*.dist-info\\licenses).
 
 Sidest
   Sidest\\ is the mod folder. The zip holds only its layout and README files; mods are added by the player.
+  Stadium packs for later games are converted on the player's own computer and are never part of a release.
 
 Trademarks
   Pro Evolution Soccer, PES, PlayStation and related names, logos and marks belong to their owners
@@ -98,6 +106,17 @@ def add_python(embed_zip, dest):
         sys.exit("python.exe is missing from the Python package")
 
 
+def add_pillow(wheel, dest):
+    """Unpacks the Pillow wheel into the bundled Python. It must be built for that Python version."""
+    version = next(m[1] for p in dest.glob("python*._pth") if (m := re.match(r"python(\d+)\._pth", p.name)))
+    if not re.fullmatch(rf"pillow-[\d.]+-cp{version}-cp{version}-win_amd64\.whl", wheel.name, re.I):
+        sys.exit(f"{wheel.name} is not the Pillow wheel for the bundled Python: pillow-x.y.z-cp{version}-cp{version}-win_amd64.whl")
+    with zipfile.ZipFile(wheel) as z:
+        z.extractall(dest)
+    if not (dest / "PIL" / "Image.py").is_file():
+        sys.exit(f"{wheel.name} holds no Pillow")
+
+
 FSR4_PREFIX = "fsr4_model_v07_i8_"
 FSR4_EXTRA = ("LICENSE-FSR4-v07.txt", "rcas.spv", "spd_auto_exposure.spv")
 
@@ -126,6 +145,7 @@ def nvidia_files(folder):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--python-embed", required=True, type=Path, help="python-3.x.y-embed-amd64.zip from python.org")
+    ap.add_argument("--pillow-wheel", required=True, type=Path, help="pillow-x.y.z-cp3NN-cp3NN-win_amd64.whl from pypi.org")
     ap.add_argument("--version", default="0.2.0")
     ap.add_argument("--out", type=Path, default=ROOT / "dist")
     ap.add_argument("--dll-dir", type=Path, help="folder with the MSYS2 DLLs (default: the folder of objdump)")
@@ -140,6 +160,8 @@ def main():
             sys.exit(f"out/{name} is missing: run ./build.sh first")
     if not args.python_embed.is_file():
         sys.exit(f"{args.python_embed} not found")
+    if not args.pillow_wheel.is_file():
+        sys.exit(f"{args.pillow_wheel} not found")
 
     name = f"2017RECOMP-{args.version}-windows"
     stage = args.out / name
@@ -166,6 +188,9 @@ def main():
         shutil.copy2(readme, target)
     (stage / "NOTICE-RELEASE.txt").write_text(NOTICE, encoding="utf-8")
     add_python(args.python_embed, stage / "python")
+    add_pillow(args.pillow_wheel, stage / "python")
+    # The bundled Python must be able to load the converter with everything it needs.
+    subprocess.run([str(stage / "python" / "python.exe"), "-B", "-c", "import sidest_stadiums, PIL.DdsImagePlugin, PIL._imaging"], check=True)
     tiers = add_fsr4(ROOT / "fsr4_shaders", stage / "fsr4_shaders")
     if "2160" not in tiers:
         print("note: no FSR 4 2160 tier, so FSR 4 cannot run at outputs wider than 1920 or taller than 1080 "

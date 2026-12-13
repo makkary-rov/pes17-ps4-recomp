@@ -8,9 +8,11 @@ import math
 import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 import fl_stadium as s
+from test_fl_thin import model as thin_model
 
 SCENES = '/Assets/pes16/model/bg/st009/scenes/'
 PKG = 'Asset/model/bg/st009/#Win/st009.fpk'
@@ -52,23 +54,23 @@ def fmdl(shader=('fox3DDF_Blin_LNM', 'fox3DDF_Blin_LNM'), meshes=2, levels=1, pa
 
 
 def prop_model(box=(1, 1, -1, -1), textures=()):
-    """A model with a bounding box (+x, +z, -x, -z) and (folder, file) textures."""
+    """A model with one mesh, a bounding box (+x, +z, -x, -z) and (folder, file) textures."""
     names = [''] + sorted({t for pair in textures for t in pair})     # each text once, as in the game's
     text, records = b'', b''
     for n in names:
         records += struct.pack('<HHI', 3, len(n), len(text))
         text += n.encode() + b'\0'
-    blocks = [(6, len(textures), b''.join(struct.pack('<HH', names.index(t), names.index(f)) for f, t in textures)),
+    blocks = [(3, 1, bytes(48)), (6, len(textures), b''.join(struct.pack('<HH', names.index(t), names.index(f)) for f, t in textures)),
               (12, len(names), records),
               (13, 1, struct.pack('<8f', box[0], 0, box[1], 1, box[2], 0, box[3], 1))]
-    table, body, start = b'', b'', 0x40 + 8 * 3 + 12
+    table, body, start = b'', b'', 0x40 + 8 * 4 + 12
     start += -start % 16
     for b, n, data in blocks:
         table += struct.pack('<HHI', b, n, len(body))
         body += data + bytes(-len(data) % 16)
     table += struct.pack('<3I', 3, 0, len(text))
     head = (b'FMDL' + struct.pack('<fQQQ', 2.03, 0x40, 0, 0)
-            + struct.pack('<6I', 3, 1, start, len(body), start + len(body), len(text))).ljust(0x40, b'\0')
+            + struct.pack('<6I', 4, 1, start, len(body), start + len(body), len(text))).ljust(0x40, b'\0')
     return (head + table).ljust(start, b'\0') + body + text
 
 
@@ -297,6 +299,63 @@ class Placement(unittest.TestCase):
                          {'a/st041/st041.fpkd': package([('/Assets/st041/x', b'')]), 'a/st041/x.xml': b'st041', 'a/st041_x.ftex': b'st009'})
 
 
+class LaterStadium(unittest.TestCase):
+    """Football Life's stadiums/common: folders that only add to a stadium the game has itself."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.later, self.pack = Path(tmp.name) / 'later', Path(tmp.name) / 'Some Arena'
+        self.lists = self.later / 'SiderAddons/content/stadiums'
+        self.lists.mkdir(parents=True)
+        self.thumbs = self.pack / 'common/render/thumbnail/stadium'
+        self.thumbs.mkdir(parents=True)
+
+    def test_number_from_the_lists(self):
+        (self.lists / 'map_teams.txt').write_text('# 127, 033, x, common\\Some Arena\n127,\t011,\tSome Arena, common\\Some Arena\t# B\n')
+        self.assertEqual(s.base_tag(self.pack, self.later), 'st011')
+
+    def test_number_from_the_thumbnail(self):
+        self.assertIsNone(s.base_tag(self.pack, self.later))
+        (self.thumbs / 'st012.dds').write_bytes(b'')
+        self.assertEqual(s.base_tag(self.pack, self.later), 'st012')
+        (self.thumbs / 'st013.dds').write_bytes(b'')
+        self.assertIsNone(s.base_tag(self.pack, self.later))
+
+    def test_build_starts_from_the_games_own_stadium(self):
+        (self.thumbs / 'st012.dds').write_bytes(b'')
+        asked = []
+
+        class Later:
+            def __init__(self, folder):
+                pass
+
+            def stadium(self, tag):
+                asked.append(tag)
+                raise ValueError('enough')
+        with patch.object(s, 'LaterGame', Later), self.assertRaisesRegex(ValueError, 'enough'):
+            s.build(self.pack, self.pack.parent / 'out', log=quiet, later=self.later)
+        self.assertEqual(asked, ['st012'])
+
+    def test_files_of_the_games_own_stadium(self):
+        class Fake:
+            def __init__(self, path):
+                path = Path(path)
+                self.files = {'asset/model/bg/st011/#win/st011.fpk': 0} if path.name == 'st011.cpk' else {
+                    'asset/model/bg/st011.cpk': 0, 'asset/model/bg/common/ad/#win/ad_st011_cl.fpk': 0,
+                    'asset/model/bg/common/ad/#win/ad_st012_cl.fpk': 0, 'common/bg/model/bg/tv/st011/tv_condition.xml': 0}
+
+            def read(self, key):
+                return key.encode()
+        (self.later / 'Data').mkdir()
+        (self.later / 'Data/dt30_g4.cpk').write_bytes(b'')
+        with patch.object(s, 'Archive', Fake):
+            later = s.LaterGame(self.later)
+            self.assertEqual(sorted(later.stadium('st011')), [
+                'Asset/model/bg/common/ad/#Win/ad_st011_cl.fpk', 'Asset/model/bg/st011/#Win/st011.fpk', 'common/bg/model/bg/tv/st011/tv_condition.xml'])
+            with self.assertRaises(ValueError):
+                later.stadium('st099')
+
+
 class WalkOut(unittest.TestCase):
     """table_ent.bin: which scene files a stadium's walk-out uses."""
 
@@ -319,6 +378,16 @@ class WalkOut(unittest.TestCase):
         self.assertEqual(got[2], self.row(0, [b'cam41', b'pl'], 0x200, 0x129))
         self.assertEqual(got[4], self.row(0, [b'cup', b'pl'], 0x208, 0x129))      # the scene's other default rows
         self.assertEqual(len(got), 6)
+
+    def test_a_row_the_game_has_for_the_stadium_goes(self):
+        """Stadium 4 has tunnel rows in this game; the first row that fits plays, so they hid the pack's."""
+        own, cup = self.row(0, [b'old', b'old'], 0x200, 0x104), self.row(0, [b'old', b'old'], 0x20c, 0x104)
+        got = s.stadium_scenes([own, cup, *self.rows], 4, {b'cam': b'cam4'})
+        mine = [r for r in got if 0x104 in r[2] and r[0] == 0]
+        self.assertNotIn(own, got)
+        self.assertIn(self.row(0, [b'cam4', b'pl'], 0x200, 0x104), mine)
+        self.assertIn(cup, got)                                     # nothing of the pack's takes its place
+        self.assertEqual([r for r in got if 0x107 in r[2]], [self.rows[1]])
 
     def test_tunnel_gets_the_stadium_name(self):
         old, new = s.PASSAGE_DIR + 'passage_02/#Win/passage_02.fpk', s.PASSAGE_DIR + 'passage_st041/'
@@ -519,6 +588,32 @@ class Glow(unittest.TestCase):
         for m in (fmdl(), led_model(1.0), prop_model()):
             self.assertIsNone(s.fmdl_glow(m))
 
+    def test_glass_and_layers_of_the_latest_games(self):
+        for variant, pair in (('pes3DFW_Glass3', ('fox_3dfw_glass_commonref', 'fox3DFW_Glass_CommonRef_LNM')),
+                              ('pes3DFW_Glass3_NrmUV', ('fox_3dfw_glass_commonref', 'fox3DFW_Glass_CommonRef_LNM')),
+                              ('pes3DFW_Glass2_ShadowLayer_ShadowUV', ('pes_3dfw_glass', 'pes3DFW_Glass_LNM')),
+                              ('fox3DDF_GGX_LayerMul', ('fox_3ddf_layer', 'fox3DDF_Blin_LayerMul_LNM')),
+                              ('fox3DDF_GGX_LayerBl_MaskUV', ('fox_3ddf_layer_maskuv', 'fox3DDF_Blin_LayerBl_MaskUV_LNM')),
+                              ('fox3DDF_GGX_LayerBl_SubNorm_MaskUV', ('fox_3ddf_layer_subnorm_maskuv', 'fox3DDF_Blin_LayerBl_SubNorm_MaskUV_LNM')),
+                              ('fox3DDF_Blin_Translucent_SubTrm', ('fox_3ddf_translucent', 'fox3DDF_Blin_Translucent_LNM')),
+                              ('pes3DDC_Adjust_100_GGX', ('pes_3ddc_adjust', 'pes3DDC_Adjust_100_LNM'))):
+            new, unknown = s.fmdl_shaders(fmdl(('family', variant)))
+            self.assertEqual((shader_names(new), unknown), (pair, set()))
+
+    def test_layers_on_the_ground(self):
+        """Rain and snow lie in models of their own. The rain's material has another name here; snow would lie
+        in every match."""
+        home = 'Asset/model/bg/st009/#Win/st009.fpk'
+        rain, snow = fmdl(('pes_3ddc_puddle_ggx', 'pes3DDC_Puddle_GGX')), fmdl(('fox_3ddc_ggx_alphamask', 'fox3DDC_GGX_AlphaMask'))
+        files, log = {home: package([('/a/center1_rain.fmdl', rain), ('/a/center1_snow.fmdl', snow)])}, []
+        s.fit_models(files, 'st009', log.append)
+        got = dict(s.fpk_read(files[home]))
+        self.assertEqual(shader_names(got['/a/center1_rain.fmdl']), ('pes_3ddc_puddle', 'pes3DDC_Puddle_LNM'))
+        indices = lambda m: section1(m, 2)[32:44]
+        self.assertTrue(any(indices(got['/a/center1_rain.fmdl'])))
+        self.assertFalse(any(indices(got['/a/center1_snow.fmdl'])))
+        self.assertFalse([x for x in log if 'no known' in x])
+
     def test_every_package_and_unknown_shaders_are_named(self):
         key, log = 'Asset/model/bg/st009/ad/#Win/ad_st009_cl.fpk', []
         files = {key: package([('/Assets/a.fmdl', glow_model([(s.GLOW_SCROLL, 'a', 'a', 700), ('fox3DDF_New', 'a', 'a', 1)]))])}
@@ -594,6 +689,49 @@ class Aerial(unittest.TestCase):
         self.assertEqual(s.own_aerial(pack, 'st009', self.Stock, self.Stock(), quiet), ({}, {}))
         del pack[s.TABLE]                               # Stamford Bridge: no table at all
         self.assertEqual(s.own_aerial(pack, 'st009', self.Stock, self.Stock(), quiet), ({}, {}))
+
+    def crowd_pack(self):
+        """Anfield: no table; the scene for the people of every opening names the surroundings."""
+        pack = self.pack()
+        del pack[s.TABLE], pack[s.SCENE_DIR + self.CAM.decode()], pack[s.SCENE_DIR + self.AROUND.decode()]
+        for crowd, camera, _ in s.AROUND_IN_CROWD:
+            pack[s.SCENE_DIR + crowd] = self.fdc(crowd.encode(), [self.thing(f'cpk_dat/{self.BG}st004_bg_all.fpk')])
+            pack[s.SCENE_DIR + camera] = self.fdc(camera.encode(), [(1, bytes(156)), (6, bytes(284))])
+        return pack
+
+    def test_surroundings_named_by_the_crowd_scene(self):
+        out, swap = s.own_aerial(self.crowd_pack(), 'st009', self.Stock, self.Stock(), quiet)
+        self.assertEqual(swap, {
+            **{b'ent_obj_stadiumbg_st002_%s.fdc' % w: b'ent_obj_stadiumbg_st009.fdc' for w in (b'df', b'dr', b'nf')},
+            **{b'ent_001_aerial_st002_cam_%s.fdc' % w: b'ent_001_aerial_st009_cam_nf.fdc' for w in (b'df', b'nf')},
+            **{b'ent_020_st002_cam_aerial_%s.fdc' % w: b'ent_020_st009_cam_aerial_nf.fdc' for w in (b'df', b'nf')}})
+        kinds = lambda name: [k for k, _ in s.scene_read(s.bundle_read(out[s.SCENE_DIR + name])[0][1])]
+        self.assertEqual(kinds('ent_obj_stadiumbg_st009.fdc'), [5])
+        self.assertEqual(kinds('ent_001_aerial_st009_cam_nf.fdc'), [6])         # its light goes
+        self.assertIn(s.AROUND_DIR + 'st009_bg/#Win/st009_bg_all.fpk', out)
+
+    def test_only_pictures_of_the_folder_get_its_new_name(self):
+        """A picture in the stadium's own folder may carry the surroundings' number in its name."""
+        pack, stadium = self.pack(), '/Assets/pes16/model/bg/st009/sourceimages/tga/'
+        here = self.INNER + 'sourceimages/tga/'
+        pack[self.BG + '#Win/st004_bg_all.fpk'] = package([(self.INNER + 'a.fmdl', prop_model(textures=[
+            (stadium, 'st007_bg_house.tga'), (here, 'st007_bg_tree.tga')]))])
+        pack[self.BG + '#Win/st004_bg_all.fpkd'] = package([(self.INNER + 'a.fox2', scene([self.INNER + 'a.fmdl']))])
+        pack['common' + here[len('/Assets/pes16'):] + '#windx11/st007_bg_tree.ftex'] = b'picture'    # not in the package's folder
+        with patch.object(s, 'normalise', lambda d: d), patch.object(s, 'add_mips', lambda d: d):
+            out, _ = s.own_aerial(pack, 'st009', self.Stock, self.Stock(), quiet)
+        model = s.fpk_read(out[s.AROUND_DIR + 'st009_bg/#Win/st009_bg_all.fpk'])[0][1]
+        new = here.replace('st007', 'st009')
+        self.assertEqual({t[:2] for t in s.fmdl_textures(model)}, {(stadium, 'st007_bg_house.tga'), (new, 'st009_bg_tree.tga')})
+        self.assertEqual(out['common' + new[len('/Assets/pes16'):] + '#windx11/st009_bg_tree.ftex'], b'picture')
+
+    def test_second_aerial_shot(self):
+        row = WalkOut.row
+        stock = row(self, 0, [b'ent_020_st002_cam_aerial_nf.fdc', self.AROUND], 0x1200, 0x102)
+        swap = {self.AROUND: b'around'}
+        self.assertEqual(s.aerial_scenes([stock], 9, swap), [stock])            # the pack has no such camera
+        swap[b'ent_020_st002_cam_aerial_nf.fdc'] = b'again'
+        self.assertEqual(s.aerial_scenes([stock], 9, swap), [stock, row(self, 0, [b'again', b'around'], 0x1200, 0x109)])
 
     def test_rows_for_the_stadium(self):
         row = WalkOut.row
@@ -925,6 +1063,15 @@ class SharedTextures(unittest.TestCase):
         self.assertEqual(self.run_it(['va_pos.tga'], {}, {'va_pos.ftex': b'\x0e'})[3], {})
 
 
+class Cores(unittest.TestCase):
+    def test_the_order_is_kept(self):
+        """The largest textures are handed out first, to several processes."""
+        datas = [bytes([i]) * (i % 5 + 1) * 600_000 for i in range(20)]
+        with patch.object(s, 'ftex_info', lambda d: (4, 4, 4, 1)), patch.object(s, 'normalise', zlib.crc32):
+            self.assertEqual(s.normalise_all(datas), [zlib.crc32(d) for d in datas])
+            self.assertEqual(s.normalise_all(datas[:2]), [zlib.crc32(d) for d in datas[:2]])
+
+
 class MissingModels(unittest.TestCase):
     def test_every_scene_model_exists_and_the_scene_is_unchanged(self):
         want = [SCENES + n + '.fmdl' for n in ('back1', 'center1', 'center3', 'front1')]
@@ -944,6 +1091,47 @@ class MissingModels(unittest.TestCase):
         other = {PKG: package([(want[0], fmdl()), (want[1], b'')]), PKG + 'd': package([('/Assets/st009.fox2', scene(want))])}
         s.fill_missing_models(other, 'st009', quiet)
         self.assertEqual(dict(s.fpk_read(other[PKG]))[want[1]], s.fmdl_invisible(fmdl()))
+
+    def test_a_model_without_meshes_counts_as_missing(self):
+        """Anfield hides center2, center3, left3 and right3 with one: the game crashed at guest 0x1a07e07."""
+        hidden = bytearray(fmdl())
+        blocks = struct.unpack_from('<I', hidden, 0x20)[0]
+        at = next(o for o in range(0x40, 0x40 + 8 * blocks, 8) if struct.unpack_from('<H', hidden, o)[0] == 3)
+        struct.pack_into('<H', hidden, at + 2, 0)
+        want = [SCENES + n + '.fmdl' for n in ('center1', 'center2')]
+        other = {PKG: package([(want[0], fmdl()), (want[1], bytes(hidden))]), PKG + 'd': package([('/Assets/st009.fox2', scene(want))])}
+        s.fill_missing_models(other, 'st009', quiet)
+        self.assertEqual(dict(s.fpk_read(other[PKG]))[want[1]], s.fmdl_invisible(fmdl()))
+        # a package with nothing else borrows from the stadium's others
+        side = 'Asset/model/bg/st009/tv/#Win/tv_st009.fpk'
+        other = {PKG: package([(want[0], fmdl())]), PKG + 'd': package([('/Assets/st009.fox2', scene(want[:1]))]),
+                 side: package([(want[1], bytes(hidden))]), side + 'd': package([('/Assets/tv.fox2', scene(want[1:]))])}
+        s.fill_missing_models(other, 'st009', quiet)
+        self.assertEqual(s.fpk_read(other[side]), [(want[1], s.fmdl_invisible(fmdl()))])
+
+    def test_stand_ins_are_small(self):
+        """Etihad's 24 stand-ins were copies of a 3 MB model."""
+        points = [(k, 0, 0) for k in range(900)]
+        real = thin_model([(points, [(k, k + 1, k + 2) for k in range(0, 900, 3)])], ('fox_3ddf_ggx', 'fox3DDF_GGX'))
+        want = [SCENES + n + '.fmdl' for n in ('center1', 'center2')]
+        other = {PKG: package([(want[0], real)]), PKG + 'd': package([('/Assets/st009.fox2', scene(want))])}
+        s.fill_missing_models(other, 'st009', quiet)
+        files = dict(s.fpk_read(other[PKG]))
+        self.assertEqual(files[want[0]], real)
+        self.assertLess(len(files[want[1]]), 1200)
+
+    def test_mesh_group_that_is_not_there(self):
+        """Etihad's ground names group 19 of 1."""
+        m = bytearray(fmdl())
+        blocks = struct.unpack_from("<I", m, 0x20)[0]
+        row = next(o for o in range(0x40, 0x40 + 8 * blocks, 8) if struct.unpack_from('<H', m, o)[0] == 16)
+        struct.pack_into('<2H', m, row, 1, 1)           # the fixture has no list of groups: one entry
+        at = block(m, 2)[1]
+        struct.pack_into('<H', m, at + 4, 0)
+        struct.pack_into('<H', m, at + 36, 19)
+        new = s.fmdl_groups(bytes(m))
+        self.assertEqual([struct.unpack_from('<H', new, at + 32 * i + 4)[0] for i in range(2)], [0, 0])
+        self.assertIsNone(s.fmdl_groups(new))
 
     def test_side_scenes_too(self):
         side = 'Asset/model/bg/st009/scarecrow/#Win/scarecrow_st009.fpk'

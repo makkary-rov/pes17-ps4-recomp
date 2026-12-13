@@ -7,7 +7,9 @@
  * - Stadium packs (Sidest/stadiums/<Name>/Asset/model/bg/stNNN/...) are used as they come: the model
  *   files become a generated stNNN.cpk, the stadium gets a row in Stadium.bin and an id in the
  *   stadium list, and the pack's other stadium files go where the game keeps those of other stadiums.
- *   Of a pack's walk-out table (table_ent.bin) only the rows for its stadium are used. */
+ *   Of a pack's walk-out table (table_ent.bin) only the rows for its stadium are used.
+ * - A pack made for a later game is replaced by its converted copy in Sidest/_converted/<Name>, which
+ *   the launcher makes (scripts/sidest_stadiums.py); without one it is not used. */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "runtime_sidest.h"
@@ -230,6 +232,42 @@ static Pack *detect_pack(const Mod *m) {
     closedir(d);
     return p;
 }
+static unsigned char *read_host(const char *path,size_t *len);
+/* Was the pack made for a later game (PES 2019 and up)? Its scene then has StadiumModel entries of a
+ * newer version than this game's 2, or EnlightenStadiumModel ones; the game crashes on such a pack. An
+ * entity: "ent" at +6, version u16 at +0x1a, class hash u64 at +0x1c. */
+static int is_later_pack(const Pack *p,const char *mod_path) {
+    static const unsigned char model[8]={0xab,0x42,0xce,0x37,0x2d,0x21}, enlighten[8]={0x4a,0x74,0x44,0x61,0xf2,0xf9};
+    char path[2300]; snprintf(path,sizeof(path),"%s/Asset/model/bg/%s/#Win/%s.fpkd",mod_path,p->tag,p->tag);
+    size_t n=0; int later=0;
+    unsigned char *d=read_host(path,&n);
+    for (size_t i=0x1c;d && !later && i+8<=n;++i) {
+        int plain=!memcmp(d+i,model,8);
+        if ((!plain && memcmp(d+i,enlighten,8)) || memcmp(d+i-0x1c+6,"ent",3)) continue;
+        later=!plain || (d[i-2]|d[i-1]<<8)>2;
+    }
+    free(d);
+    return later;
+}
+/* The pack to use for a mod in "stadiums": the mod itself, or its converted copy, whose path then
+ * takes the place of the mod's. NULL when there is none to use. */
+static Pack *choose_pack(Mod *m,const char *dir) {
+    Pack *p=detect_pack(m);
+    int later=p && is_later_pack(p,m->path);
+    if ((p && !later) || ci_cmp(m->category,"stadiums")) return p;
+    Mod made=*m; char path[2048];
+    int fits=(size_t)snprintf(path,sizeof(path),"%s/_converted/%s",dir,m->name)<sizeof(path);
+    made.path=path;
+    Pack *copy=fits ? detect_pack(&made) : NULL;
+    free_pack(p);
+    if (copy) {
+        char *own=copy_string(path);
+        if (!own) { free_pack(copy); return NULL; }
+        free(m->path); m->path=own;
+    } else if (later)
+        printf("Sidest: stadiums/%s is made for a later game and not converted: start the game from the launcher, which converts it\n",m->name);
+    return copy;
+}
 static int synth_push(Pack *p,const char *dir,const char *file,const char *host,int64_t size) {
     if (p->count==p->cap) {
         size_t n=p->cap ? p->cap*2 : 256;
@@ -336,7 +374,7 @@ int sidest_configure(const char *dir) {
     apply_load_order(dir,mods,n);
     Collect c={0};
     for (size_t i=0;i<n && !bad;++i) {
-        Pack *p=detect_pack(&mods[i]);
+        Pack *p=choose_pack(&mods[i],dir);
         if (p) {
             char model[2200]; snprintf(model,sizeof(model),"%s/Asset/model/bg/%s",mods[i].path,p->tag);
             /* collect_synth keeps paths relative to the mod folder: Asset/model/bg/stNNN/... */

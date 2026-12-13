@@ -77,6 +77,74 @@ The folder name becomes the stadium name.
 7. A folder in `stadiums` without a readable model is not used at all, so its loose files (for
    example generic cutscenes) cannot replace shared game files.
 
+## Conversion at game start
+
+Play in the launcher runs `scripts/sidest_stadiums.py` first (tests: `tests/test_sidest_stadiums.py`):
+
+1. A pack is for a later game when its main scene has `StadiumModel` entries above version 2, or
+   `EnlightenStadiumModel` ones. Right for all 13 Football Life packs, the PES 2019 London and Wembley
+   ones, all converted packs and stock st001 [V].
+2. Those are converted with `fl_stadium.py` into `Sidest/_converted/<Name>`, written beside it first and
+   renamed when complete. `state.json` there holds what each was made from (names, sizes and dates of its
+   files, `CONVERTER_VERSION`, whether a later game was found) and it is made again when one changes.
+   **Raise `CONVERTER_VERSION` when the converter's output changes.** A pack that failed is not tried again
+   until it changes, except after a full disk or too little memory.
+3. Ids: the pack's own when the game and the other packs leave it free, else the lowest free one. Every
+   name keeps its id for good, also when switched off. st009 is never given out.
+4. The loader (`choose_pack`) uses the converted copy in place of the pack. A pack for a later game
+   without one is not used, so starting `pes17recomp.exe` directly cannot crash on it.
+
+Anfield and Molineux together took 213 s at first and 46 s now, with the same bytes: textures are
+converted on up to 8 processor cores. Pillow's own DXT5 writer is faster still but worse (mean over 24
+pictures: colour 37.2 against 38.7 dB, alpha, which holds half of every normal map, 79.8 against 93.2 dB).
+With nothing to convert the step takes about 1.3 s.
+
+**Empty models.** Football Life's Anfield hides four parts of its stands with a 448-byte model that has no
+mesh and no mesh group (blocks 1 and 3). This game reads the group of every entry in block 2 without a check
+(FUN_02a065e0): access violation at guest 0x1a07e07 while the stadium loads [V, log of 2026-12-13 and
+disassembly]. They now count as missing and become invisible models. No other Football Life pack in the
+folder and no stock stadium looked at has one.
+
+**Anfield: tunnel, aerial opening, ground layers (2026-12-13, from files [V]; confirmed in a match [V: user]).**
+
+- *Tunnel.* The game plays the first row of `table_ent.bin` that fits. This game's table has tunnel rows for
+  stadium 4 (and for 1, 2, 6, 7, 11-20, 22-24, 27-31, 34-36, 38, 40, 42-46, 49-51), and the pack's rows stood behind
+  them. A pack's row now replaces the stadium's own row of the same scene and conditions (`stadium_scenes`).
+- *Aerial without a table.* Anfield has no `table_ent.bin`. Scenes every opening loads
+  (`ent_001_view_st000_mob.fdc`, `ent_020_order01_st000_mob.fdc`) name its surroundings, `st007_bg`, in place of
+  people; the camera is in `ent_001_view_st000_cam1.fdc` and `ent_020_st000_cam.fdc`. `own_aerial` recognises this
+  and gives the stadium copies of Camp Nou's (st002) rows of `ENT_001_CMN`, `ENT_020_ORDER01` and `ORDER02`.
+  The light is st002's. `st004_bg` in the pack is nearly empty.
+- *Size.* `st007_bg_main001.fpk` is 204 MB (3 million triangles, half of them leaves); this game's largest
+  surroundings are 21.6 MB. `fl_thin.py` brings a package down to 24 MB of meshes: whole loose pieces go, smallest
+  for their distance first; leaves get fewer and larger. Whether the game could load more is not known.
+- *Picture names.* Surroundings get the folder `stNNN_bg`; a picture in the stadium's own folder that has the old
+  number in its name (`st007_bg_buld212_bsm`) keeps it, 47 in Anfield.
+- *Letters and streaks on the pitch.* `center1_rain.fmdl` (a wet layer over the pitch) uses `pes3DDC_Puddle_GGX`,
+  which this game lacks; it then showed another picture (the tunnel's sign). Now `pes3DDC_Puddle_LNM`, as in this
+  game's own rain layers. `*_snow.fmdl` is made invisible: no stock stadium has such a layer.
+
+**Gaps closed after converting all 19 Football Life packs with a stadium (2026-12-13, from files [V]; of these
+changes none has been seen in a match).**
+
+- *PES 2018 scene tracks.* Type 5 with 440 bytes is this game's 444-byte track with two u16 in front; type 0 with 60
+  bytes is the 64-byte one without its second word. Signal Iduna Park gets its own tunnel by that. Type 0 with 40
+  bytes (with cameras of 276 and settings of 172 bytes) is still refused: two opening cameras, of San Siro and
+  Giuseppe Meazza.
+- *Materials.* `pes3DFW_Glass3` (no reflection picture) becomes `fox3DFW_Glass_CommonRef_LNM`; `..._LayerMul`,
+  `..._LayerBl_MaskUV`, `..._LayerBl_SubNorm_MaskUV`, `pes3DDC_Adjust_100_GGX`, `Blin_Translucent_SubTrm` and
+  `Glass2_ShadowLayer_ShadowUV` become this game's plainer ones. No material in the 19 packs is unknown now.
+- *Stand-ins for missing models* were copies of the package's smallest model with all its vertices: 24 x 3 MB in
+  Etihad's and Wanda's surroundings. `fmdl_stub` keeps one vertex per mesh.
+- *Mesh groups.* Etihad's ground and Stamford Bridge's bench name a group behind the end of the list (19 of 1), which
+  this game reads unchecked (see "Empty models"). `fmdl_groups` uses the first one.
+- *Stadiums of the later game itself.* Most folders in Football Life's `stadiums/common` hold only extras (Allianz
+  Arena: one thumbnail); the stadium is `asset/model/bg/stNNN.cpk` in `dt30_g4.cpk` or `dt19_x64.cpk`. When such a
+  folder lies in `Sidest/stadiums`, `base_tag` finds its number in the `map_*.txt` lists (Allianz Arena 11, Wembley 5,
+  Emirates 52, Johan Cruijff Arena 70), else from the thumbnail, and `LaterGame.stadium` supplies it.
+  Their tunnels and aerial openings are rows for that number in Football Life's own `table_ent.bin`
+  (`ent_007_st011_*`, `ent_001_aerial_st011_*`): not carried over yet.
+
 ## Tested packs
 
 | Pack | Made for | Result | Cause |
@@ -534,7 +602,8 @@ What stopped ten of them at first:
 - DXT3 becomes DXT5 with the same colours; a model of 0 bytes (Bernabeu) counts as missing.
 
 **Which scenes convert:** of the 2,776 scenes in Football Life 26's stadium packs 2,625 convert and 151 are refused, all for
-three older track sizes: type 5 with 440 bytes (119), type 0 with 40 (18) and type 0 with 60 (14) [V]. They are in
+three older track sizes: type 5 with 440 bytes (119), type 0 with 40 (18) and type 0 with 60 (14) [V]. (Later that day
+the first and the last were added; only the 18 are refused now.) They are in
 Anfield, Giuseppe Meazza, San Siro, Signal Iduna Park, Wanda Metropolitano and the `common` folder. Converting does not
 prove a scene plays: only Stamford Bridge's have been seen.
 
@@ -585,7 +654,7 @@ stadium's own name, and adds a copy of each of st002's four rows for the stadium
 - Their scenes name 23 to 49 models that the packages lack; every stock package is complete, so invisible ones are added.
 - Surroundings that exist nowhere are taken out of the scene: the game waits for them for ever. The game's own is used
   where the pack has none.
-- Not carried over: the set's light (st002's own is used), the walk-out aerials `ENT_016` and `ENT_020`, result scenes, AddOn
+- Not carried over: the set's light (st002's own is used), the walk-out aerials `ENT_016` and (for packs with a table) `ENT_020`, result scenes, AddOn
   folders.
 - Trial on ten packs [V]: Etihad, Bernabeu, Meazza, Paris, San Siro and Wanda get four rows each; Stamford Bridge, Tottenham,
   Anfield and Signal Iduna get none. Bernabeu: every file and model its rows name exists, and a drawing shows the whole
@@ -769,10 +838,9 @@ raising the game's budget, a choice not yet made.
 
 ## Open
 
-Put aside on 2026-12-13 (user: adding them may bring new problems):
-
-- Three older scene layouts the converter refuses: type 5 with 440 bytes, type 0 with 40 and with 60; 151 of 2,776 scenes.
-  Until then Anfield and Signal Iduna Park cannot have their own tunnels ("Which scenes convert" above).
+Next (user, 2026-12-13): the Allianz Arena and Signal Iduna Park the way Anfield was done. Signal Iduna Park converts
+with its own tunnel and aerial opening and needs a match. The Allianz Arena's stadium converts; its tunnel and
+aerial opening (rows for stadium 11 in Football Life's own table) are to be added.
 
 Also open for Football Life packs:
 
@@ -780,15 +848,14 @@ Also open for Football Life packs:
   whether that is the right texture is not checked.
 - Walk-out cameras (`_st000_`), tunnels and aerial openings are taken from a pack; its view, half-time and result scenes are
   not.
-- Of the converted aerial openings only Santiago Bernabeu's (st021) has been seen in the game.
+- Of the converted aerial openings Santiago Bernabeu's (st021) and Anfield's (st004) have been seen in the game.
 - Loading up to the tunnel takes about 50 s, one file at a time; a stock tunnel has not been timed to compare.
 - GPU resets at the match menu: cause unknown.
-- Before packs can simply be dropped in: conversion on start (25 to 39 s per pack by hand today, result to be kept), ids given
-  automatically (most packs are st009), working without a Football Life install for shared textures, a clear message for packs
-  that cannot work, and the remaining packs tried in matches.
+- Automatic conversion ("Conversion at game start"): the remaining packs tried in matches; more than 14 extra stadiums
+  (StadiumOrder.bin has 57 free entries, a stadium takes 4).
 - A pack's own stadium light (`af/ar`) and mowing pattern are not carried over; textures in format 12 are not handled.
-- The size limit of about 192 MiB; conversion when a pack is dropped in the folder.
-- Permanent id for London; Anfield needs converting again.
+- The size limit of about 192 MiB.
+- Permanent id for London.
 
 Older questions:
 

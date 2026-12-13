@@ -64,11 +64,17 @@ class Tracks(unittest.TestCase):
     def test_both_fades(self):
         here = struct.pack('<9f12x', 1, 2, 3, 4, 5, 6, 7, 8, 9)
         self.assertEqual(z.track_older(0, struct.pack('<16f', 1, 0, 2, 3, 99, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0)), here)
+        self.assertEqual(z.track_older(0, struct.pack('<15f', 1, 2, 3, 99, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0)), here)
         self.assertEqual(z.track_older(0, struct.pack('<14f', 1, 2, 3, 99, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0)), here)
 
     def test_models_are_named_by_xml(self):
         q = bytes(32) + b'cpk_dat/m/m.fpk'.ljust(128, b'\0') + bytes(284)
         self.assertEqual(z.track_older(5, q)[36:52], b'cpk_dat/m/m.xml\0')
+
+    def test_older_people_and_objects(self):
+        """Signal Iduna Park's: only the two numbers in front are packed."""
+        q = struct.pack('<2H', 90, 1) + bytes(range(100)) + bytes(336)
+        self.assertEqual(z.track_older(5, q), struct.pack('<2I', 90, 1) + q[4:])
 
     def test_lens_values_are_grouped(self):
         q = bytes(252) + struct.pack('<8f', 1, 10, 2, 20, 3, 30, 4, 5)

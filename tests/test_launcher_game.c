@@ -61,6 +61,27 @@ int main(void) {
     assert(PesLauncherClearStamp(data) == 1 && PesLauncherPrepared(data, game) == 0); /* a preparation that starts clears it */
     assert(PesLauncherClearStamp(data) == 1);                                          /* clearing nothing is fine */
 
+    /* Converting new stadiums: the command, and what its output lines mean. */
+    {
+        char cmd[4096];
+        assert(PesLauncherConvertArgs(cmd, sizeof(cmd), "C:/my repo", "C:/my repo/Sidest", "E:\\", "") == 1);
+        assert(strcmp(cmd, " \"C:/my repo/scripts/sidest_stadiums.py\" \"C:/my repo/Sidest\" --game \"E:\\\\\"") == 0);
+        assert(PesLauncherConvertArgs(cmd, sizeof(cmd), "r", "s", "g", "D:/Football Life 26") == 1);
+        assert(strstr(cmd, " --later-game \"D:/Football Life 26\"") != NULL);
+        assert(PesLauncherConvertArgs(cmd, 20, "r", "s", "g", "") == 0 && PesLauncherConvertArgs(cmd, sizeof(cmd), "r", "", "g", "") == 0);
+        static PesConvertState st;
+        PesLauncherConvertLine(&st, "Traceback: something else");
+        assert(st.at == 0 && st.report[0] == 0);
+        PesLauncherConvertLine(&st, "start 2 3 Parc des Princes");
+        assert(st.at == 2 && st.total == 3 && strcmp(st.name, "Parc des Princes") == 0);
+        PesLauncherConvertLine(&st, "done Parc des Princes");
+        PesLauncherConvertLine(&st, "failed San Siro: no grass");
+        PesLauncherConvertLine(&st, "note 15 stadiums are switched on");
+        assert(st.failed == 1 && strcmp(st.report, "San Siro: no grass\n15 stadiums are switched on\n") == 0);
+        for (int i = 0; i < 200; ++i) PesLauncherConvertLine(&st, "note a line that stops fitting at some point");
+        assert(strlen(st.report) < sizeof(st.report));
+    }
+
     /* The three steps: script under root/scripts, game folder, title config (not for step 1), output. */
     char args[4096];
     assert(PesLauncherStepArgs(0, args, sizeof(args), "C:/my repo", "C:/my data", "D:/games/CUSA04957") == 1);

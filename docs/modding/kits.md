@@ -66,8 +66,8 @@ Bytes:
 | 0x0D | 3 | SocksColor | |
 | 0x10 | 3 | UndershirtColor | |
 | 0x13 | 1 | unknown | |
-| 0x14 | 1 | Collar | 1 to 126 (1 to 116 used here) |
-| 0x15 | 1 | WinterCollar | 1 to 126 |
+| 0x14 | 1 | Collar | the number in `collar_NNN.fmdl`, no limit in the code (1 to 116 and 901 to 916 are here) |
+| 0x15 | 1 | WinterCollar | the same |
 | 0x26, 0x27 | 2 | unknown | |
 | 0x28 | 16 | KitFile, e.g. `u0103p1` | |
 | 0x38 | 16 | BackNumbersFile | |
@@ -211,13 +211,14 @@ python3 -I scripts/fl_kits.py --fl "D:/Football Life 26" --game D:/pes17/CUSA049
   into the same folder adds to the bundle already there.
 - It converts the `DEF` kits that this game also has for the team. A Football Life kit with no
   counterpart here (a fourth kit), a generic team here, and `CL` kits are left alone and reported.
-- Models this game lacks (collars 117-138, shirt model 151, shorts 18-20) fall back to this
-  game's model for the same kit, and the tool says so. Change bytes 0x14 and 0x15 in the bundle
-  afterwards for a better collar.
+- Collars this game lacks (117-138) are converted and added to the mod, see "Collars" below. `--collars` adds all
+  22 of them, also without `--team`: a collar mod for other kits to use.
+- Shirt model 151 and shorts 18-20 fall back to this game's model for the same kit, and the tool says so. None of
+  Football Life's 3,328 licensed kits uses them.
 - Sheets are recognised by shape (numbers 8:1, names 4:1), whatever their size. Shared Football
   Life sheets (such as `EPL_whi_back`) are converted once and written under each kit's own name;
   checked on Liverpool (103), whose Premier League sheets converted cleanly (not yet seen in game). A sheet this game lacks goes into `@dt02_ps4.cpk`.
-- The `_srm` is not written: the game's own map for the kit stays in use.
+- The `_srm` is converted (see "Raised detail").
 - Run on the Barcelona kits, its bundle and its 12 sheets match the hand-made mod byte for byte.
   The kit textures have the same colour data, and an alpha that follows the mask more closely
   (each block uses its own alpha range).
@@ -237,23 +238,21 @@ Steps:
      whole kit looks matte. Fix: rewrite only the 8-byte BC3 alpha blocks with a mask made from
      the kit's own colours (pixels far from the kit's dominant colours are decals); colour blocks
      are untouched.
-   - Football Life's `_srm` follows a different channel convention. Use this game's `_srm` for
-     the same kit slot (it is tied to the shirt template, not the design).
-4. **Collar:** this game has collars 1-116 and 901-916. Football Life adds 117-138. A definition
-   that names one of those draws a wrong neck, and adding Football Life's `collar_NNN.fmdl` (plus
-   `collar_NNN_alp.ftex`, added to `dt02_ps4.cpk` with an `@dt02_ps4.cpk` folder) **crashes the
-   game** when the kit is shown (no crash record). Set bytes 0x14 and 0x15 to a stock collar.
-   Barcelona's home kit uses 129 there; 2 (this game's own Barcelona collar) loads but is not
-   the real shape.
+   - Football Life's `_srm` follows a different channel convention and is converted (see "Raised detail").
+     This game's own for the same kit has the seams of the old shirt.
+4. **Collar:** this game has collars 1-116 and 901-916. Football Life adds 117-138, worn by 210 of its kits. The
+   plain copies crash the game; `scripts/fl_collar.py` converts them (see "Collars"). Barcelona's home kit has 129.
 5. **Number and name sheets:** Football Life's layouts differ, so these are rebuilt:
 
    | Sheet | This game | Football Life |
    |---|---|---|
    | `_back` | 128x2048, digits 0-9 stacked, one per 204.8 rows, 1 mip | 2048x256, digits in a row (not on an even grid), 12 mips; shared league sheets (`EPL_whi_back`) are 4096x512 |
    | `_leg` | 64x1024, one digit per 102.4 rows | 2048x256 like `_back` |
-   | `_name` | 512x128: A-N in the top row, O-Z and `.` below; 14 cells of 36.6 px | same grid at 4x (2048x512), letters not on an even grid; shared league sheets 1024x256 |
+   | `_name` | 512x128: A-N in the top row, O-Z and `.` below, each letter in its own place: **not evenly spaced** (`LETTERS` in `fl_kits.py`: middles 22, 62, 100, 140, 177, 209, 244, 282, 310, 336.5, 371, 406, 446, 488 and 22, 62, 102, 144, 182, 220, 258, 297, 344, 388, 428, 468, 496.5; the same on all sheets measured) | the same places at 4x (2048x512); shared league sheets 1024x256 |
    | `_chest` | 64x1024 like `_leg` | none (the chest slot is empty) |
 
+   (Letters put in 14 even cells, as the converter first did, are cut in the wrong spots: JORDI ALBA was unreadable
+   [V: user, 2026-12-13].)
    Find each glyph by its column extent, scale it to this game's glyph size (back digits about
    192 high, shorts digits 95, letters 50 in a 64 row), centre it in its cell, encode BC3 and
    write it into this game's own sheet for that slot (1 mip). The colours are in the sheets.
@@ -266,6 +265,48 @@ What Sidest needs: replacing existing files works from any mod folder. **A file 
 do not have** (such as a new collar) is only added from a folder named `@<archive>`, for example
 `@dt02_ps4.cpk/Asset/...`; elsewhere it is skipped.
 
+### Collars
+
+**Why Football Life's crashed (2026-12-13, from the program and the files [V]).** The game builds the name
+`collar_%03d.fmdl` from the number and loads it if it exists (guest 0x1cbb170, 0x1e07a40); there is no table or limit.
+A copied model crashes by its contents: the materials name `pes3DDF_Collar_NC` and `pes3DDF_Shirt_NB_NC`, which this
+game does not have (it has `_LNM`), with a pattern picture and a vertex colour.
+
+What is the same in both games: the skeleton's rest positions, the places on the kit texture (first texture
+coordinates), and the mask's layout. `fl_collar.py` keeps the shape, bones and weights and takes the rest from
+this game's collar 116:
+
+- *Two parts.* This game's collars are `pes3DDF_Collar_LNM` (outer part, kit texture v above 0.9) and
+  `pes3DDF_Shirt_NB_LNM` (the inside and plackets). Triangles are sorted into them by their place on the texture.
+- *Second texture coordinates* are places on a shared picture of creases, measured on this game's 134 collars:
+  inside `3.167u - 1.086, 0.817v - 0.119`; outer part `2.5u - 0.75` and one of two bands, `2.486v - 2.267` (30 of
+  collars 1-116) or `2.466v - 2.123`. The band is that of the closest stock collar in shape.
+- *The edge.* All collars of a game end in the same closed line, the neck opening of its shirts: 38 points here, 40 in
+  Football Life, about 5 mm apart (up to 8). Unfitted, black slits show beside the neck [V: user, first try].
+  `fit_to_shirt` moves the line onto this game's 38 points, with their bone weights, normals and texture places, and
+  bends the cloth within 4 cm along with it.
+- *Vertex colour* (baked shading in the later game) is dropped.
+- *`collar_NNN_alp`* (DXT5, only alpha: where the shirt's creases give way to the collar [I]) reaches 72 in Football Life and
+  182-189 here: the alpha is multiplied by 2.55. Its data comes in 64 KiB pieces whose size field is 0; it is
+  rewritten in 16 KiB pieces. Collars 134-138 have no mask there and get an empty one.
+
+New files go in `@dt02_ps4.cpk/Asset/model/character/uniform/nocloth/` (`#Win` and `#windx11`).
+
+### Raised detail: folds, weave, seams (2026-12-13, from the program and the files [V])
+
+No kit has a normal map of its own, in either game.
+
+- *Folds:* `common/sourceimages/shirts_nrm` (1024x4096), one for all shirts.
+- *Weave:* ShirtPattern (0x24 bits 5-7, 0 to 6) picks `uni_pattern_nrm%02d` and `uni_pattern_mtm%02d` (guest 0x1cbce60,
+  0x1cbcfc0), 64x64 and repeated; shorts get `pants_pattern_mtm`, by a small table. The files look like three weaves here:
+  0/1/2, 3/5 and 4/6. The number is not tied to a maker: 2,657 of Football Life's 3,328 licensed kits have 2. The field could
+  hold a 7, with no file in this game; not tried. Football Life's are 512x512 `uni_pattern_normal%02d`.
+- *Seams:* the `_srm` (blue 0, alpha 255) holds how the cloth, the seam lines and the armband shine. Here all 811 differ, each
+  with the cut of its shirt. Football Life has five in all: 2,574 of 2,594 kits share one general cut. The values
+  are the same on every kit checked: cloth R 139 G 230 there and R 178 G 93 here; seams and armband R 74 G 137 there and
+  R 49 G 220 here. `convert_srm` moves the block colours between them. Before that the converter kept this game's
+  file, and the new Barcelona shirt had the seams of the old one (its shoulder yoke) [V: user].
+
 ### Other versions
 
 - **PES 2018 to 2020:** same definition layout and FTEX container; expect the same steps, the font
@@ -275,8 +316,7 @@ do not have** (such as a new collar) is only added from a folder named `@<archiv
 
 ## Open
 
-1. Collars 117-138: why the Football Life model crashes (FMDL is the same version, 2.03), or a
-   table of the nearest stock collar for each.
+1. Converted collar 129 loads and shows on players (2026-12-13 [V: user]); the fitted edge and the other 21 have not been judged yet.
 2. Generic definition layout (96 bytes) and `UniColor.bin`.
 3. The unknown bytes of `_realUni.bin`: 0x13, 0x26, 0x27 and the unknown bits of words 0x1C,
    0x22 and 0x24. Football Life's 0x13 values differ from this game's for the same kits and

@@ -97,6 +97,11 @@ def _extra(q):
     return _split(q) + q[4:424] + bytes([0, q[428], 0, 0]) + q[432:444]
 
 
+def _older_extra(q):
+    """PES 2018's: this game's layout already, but for the two u16 in front."""
+    return _split(q) + q[4:]
+
+
 def _camera(q):
     w = [q[i:i + 4] for i in range(140, 284, 4)]
     tail = w[0:6] + [bytes([q[165], 0, 0, 0]), bytes(4), b'\0\0' + w[9][:2], w[9][2:] + w[10][:2]] + w[11:27]
@@ -110,7 +115,8 @@ def _same(q):
 
 
 # type -> (size in the later games, size here, conversion)
-OLDER_FADE = 56     # PES 2019-2020: no second word, shorter end
+OLDER_FADES = (56, 60)      # PES 2018 to 2020: no second word; the shorter one also lacks the last
+OLDER_EXTRA = 440           # PES 2018
 TRACKS = {
     0: (64, 48, _fade), 1: (156, 164, _picture), 2: (92, 96, lambda q: _split(q) + q[4:]), 3: (188, 188, _same),
     4: (364, 368, _person), 5: (444, 444, _extra), 6: (284, 284, _camera), 7: (324, 324, _same),
@@ -119,8 +125,10 @@ TRACKS = {
 
 def track_older(kind, data):
     """One track in this game's layout. ValueError for a type or size that is not known."""
-    if kind == 0 and len(data) == OLDER_FADE:
-        data = data[:4] + bytes(4) + data[4:] + bytes(4)
+    if kind == 0 and len(data) in OLDER_FADES:
+        data = (data[:4] + bytes(4) + data[4:]).ljust(64, b'\0')
+    if kind == 5 and len(data) == OLDER_EXTRA:
+        return _older_extra(data)
     size, here, convert = TRACKS.get(kind, (0, 0, None))
     if len(data) != size:
         raise ValueError(f'track type {kind:#x} with {len(data)} bytes')

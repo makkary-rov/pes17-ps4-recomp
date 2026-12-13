@@ -37,4 +37,19 @@ int PesLauncherStepArgs(int step, char *out, size_t cap, const char *root, const
  * cannot escape the quote). Returns 1 on success, 0 if the boot image is missing or out is too small. */
 int PesLauncherPlayArgs(char *out, size_t cap, const char *data_dir, const char *game_dir);
 
+/* The arguments that convert new stadium packs before the game starts (scripts/sidest_stadiums.py):
+ * the script, the Sidest folder, the game folder, and the later game's folder when later_game is not
+ * empty. Returns 1 on success, 0 when out is too small. */
+int PesLauncherConvertArgs(char *out, size_t cap, const char *root, const char *sidest_dir, const char *game_dir,
+                           const char *later_game);
+
+/* What the conversion has told so far, one line of its output at a time (without the line end). */
+typedef struct {
+    int at, total;      /* the stadium being converted, 1 to total; 0 before the first */
+    char name[128];     /* its name */
+    int failed;         /* how many could not be converted */
+    char report[1500];  /* what to tell the player at the end; lines that do not fit are left out */
+} PesConvertState;
+void PesLauncherConvertLine(PesConvertState *state, const char *line);
+
 #endif

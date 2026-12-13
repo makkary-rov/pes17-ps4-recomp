@@ -143,8 +143,39 @@ static void test_walk_out_tables(const char *side,const char *game) {
     assert(sidest_configure(side)>=0); check_table(cpk,four,6);
 }
 
+/* A scene with one StadiumModel entity of the given version. */
+static void put_scene(const char *side,const char *pack,int version) {
+    unsigned char d[64]={0}; char path[1024];
+    memcpy(d+8+6,"ent",3); d[8+0x1a]=(unsigned char)version;
+    memcpy(d+8+0x1c,"\xab\x42\xce\x37\x2d\x21",6);
+    snprintf(path,sizeof path,"%s/%s/Asset/model/bg/st060/#Win/st060.fpkd",side,pack);
+    make_dirs(path); write_file(path,d,sizeof d);
+}
+/* Packs for a later game: the converted copy is used, the pack itself never. */
+static void test_converted(void) {
+    char root[512],path[1100]; assert(make_root(root,sizeof root)==0);
+    put_scene(root,"stadiums/Ground",3);
+    sidest_configure(root);
+    assert(pack_total==0);
+    put_scene(root,"_converted/Ground",2);
+    put_mod(root,"_converted/Ground/Asset/model/bg/st060/#Win/st060.fpk","CONVERTED");
+    sidest_configure(root);
+    assert(pack_total==1 && packs[0]->id==60 && !strcmp(packs[0]->name,"Ground") && packs[0]->count==2);
+    assert(strstr(packs[0]->files[0].host,"/_converted/Ground/"));
+    /* a pack already for this game is used as it is, whatever was converted before */
+    put_scene(root,"stadiums/Ground",2);
+    sidest_configure(root);
+    assert(pack_total==1 && strstr(packs[0]->files[0].host,"/stadiums/Ground/"));
+    /* a folder inside a folder: only the converted copy has the layout */
+    put_scene(root,"stadiums/Deep/Deep v2",3); put_scene(root,"_converted/Deep",2);
+    snprintf(path,sizeof path,"%s/stadiums/Ground",root); rm_tree(path);
+    sidest_configure(root);
+    assert(pack_total==1 && !strcmp(packs[0]->name,"Deep"));
+    sidest_configure(""); rm_tree(root);
+}
 int main(void) {
     (void)fx_build_archive;
+    test_converted();
     char root[512];
     assert(make_root(root,sizeof root)==0);
     char side[600],game[600],cpk[700];
