@@ -411,6 +411,33 @@ class TwoChannelNormals(unittest.TestCase):
             self.assertAlmostEqual(value, want, delta=5)
 
 
+@unittest.skipUnless(importlib.util.find_spec('PIL'), 'needs Pillow')
+class OddTextures(unittest.TestCase):
+    def ftex(self, fmt, w, h, datas):
+        head = bytearray(0x40 + 16 * len(datas))
+        struct.pack_into('<4H', head, 8, fmt, w, h, 1)
+        head[0x10] = len(datas)
+        for i in range(len(datas)):
+            struct.pack_into('<3IBBH', head, 0x40 + 16 * i, len(head) + i, 0, 0, i, 0, 0)
+        return s.write_ftex(bytes(head), datas)
+
+    def test_dxt3_keeps_its_colours(self):
+        from PIL import Image
+        colour = struct.pack('<2HI', 0xF800, 0x001F, 0x1B1B1B1B)
+        d = s.normalise(self.ftex(3, 4, 4, [b'\x88' * 8 + colour]))
+        data = s.entry_data(d, 0)
+        self.assertEqual((s.ftex_info(d), data[8:]), ((4, 4, 4, 1), colour))
+        self.assertAlmostEqual(Image.frombytes('RGBA', (4, 4), data, 'bcn', 3).getpixel((2, 2))[3], 136, delta=2)
+
+    def test_sides_become_powers_of_two(self):
+        """Etihad's bannercity (529 x 264) has w x h bytes per mip where whole blocks need more."""
+        from PIL import Image
+        block = struct.pack('<8B2HI', 255, 255, 0, 0, 0, 0, 0, 0, 0xF800, 0, 0)
+        d = s.normalise(self.ftex(4, 30, 18, [(block * 40)[:30 * 18], (block * 40)[540:540 + 135]]))
+        self.assertEqual(s.ftex_info(d), (4, 32, 16, 1))
+        self.assertEqual(Image.frombytes('RGBA', (32, 16), s.entry_data(d, 0), 'bcn', 3).getpixel((30, 1)), (255, 0, 0, 255))
+
+
 class OwnPaths(unittest.TestCase):
     LIGHT = 'Asset/model/bg/st009/light/#Win/light_st009_df.fpkd'
     LUT = '/Assets/pes16/model/bg/%s/sourceimages/tga/%sdf_FILTERLUT.ftex'
@@ -472,7 +499,8 @@ class SharedTextures(unittest.TestCase):
     def run_it(self, textures, stock, later, have=None):
         model = prop_model(textures=[(self.SHARED, t) for t in textures])
         other, out = {self.KEY: package([('/Assets/a.fmdl', model)])}, dict(have or {})
-        with patch.object(s, 'normalise', lambda d: d):
+        with patch.object(s, 'normalise', lambda d: d), patch.object(s, 'add_mips', lambda d: d), \
+                patch.object(s, 'ftex_info', lambda d: (14 if d == b'\x0e' else 4, 4, 4, 1)):
             s.own_textures(other, out, 'st041', {self.INNER + k: lambda v=v: v for k, v in stock.items()},
                            {self.INNER + k: v for k, v in later.items()}.get, quiet)
         new = s.fpk_read(other[self.KEY])[0][1]
@@ -488,9 +516,29 @@ class SharedTextures(unittest.TestCase):
         old, new, _, out = self.run_it(['old_bsm.tga'], {'old_bsm.ftex': b'o'}, {'old_bsm.ftex': b'c'})
         self.assertEqual((new, out), (old, {}))
 
-    def test_same_name_in_the_stadium_is_refused(self):
-        with self.assertRaises(ValueError):
-            self.run_it(['coat.tga'], {}, {'coat.ftex': b'c'}, {self.OUT + 'coat.ftex': b'x'})
+    def test_same_name_for_another_picture_gets_its_own_folder(self):
+        """Tottenham: Export48 is one picture in the stadium and another on the ad boards."""
+        _, _, names, out = self.run_it(['coat.tga'], {}, {'coat.ftex': b'c'}, {self.OUT + 'Coat.ftex': b'x'})
+        self.assertEqual(names, [('/Assets/pes16/model/bg/st041/staff/common/sourceimages/tga/', 'coat.tga')])
+        self.assertEqual(out, {self.OUT + 'Coat.ftex': b'x',
+                               'Asset/model/bg/st041/staff/common/sourceimages/tga/#windx11/coat.ftex': b'c'})
+
+    def test_same_picture_is_used_once(self):
+        _, _, names, out = self.run_it(['coat.tga'], {}, {'coat.ftex': b'c'}, {self.OUT + 'Coat.ftex': b'c'})
+        self.assertEqual((names, out), ([(self.OWN, 'coat.tga')], {self.OUT + 'Coat.ftex': b'c'}))
+
+    def test_cut_scene_folder(self):
+        """Anfield's stands take textures from its tunnel's folder (common/demo/... in the pack)."""
+        with patch.object(self, 'SHARED', s.DEMO + 'fixdemoobj/passage/passage_st004/sourceimages/tga/'), \
+                patch.object(self, 'INNER', 'common/demo/fixdemoobj/passage/passage_st004/sourceimages/tga/#windx11/'):
+            _, _, names, out = self.run_it(['wall.tga'], {}, {'wall.ftex': b'w'})
+            _, _, clash, both = self.run_it(['wall.tga'], {}, {'wall.ftex': b'w'}, {self.OUT + 'wall.ftex': b'x'})
+        self.assertEqual((names, out), ([(self.OWN, 'wall.tga')], {self.OUT + 'wall.ftex': b'w'}))
+        self.assertEqual(clash, [('/Assets/pes16/model/bg/st041/demo/sourceimages/tga/', 'wall.tga')])
+        self.assertEqual(sorted(both.values()), [b'w', b'x'])
+
+    def test_movement_data_is_left_out(self):
+        self.assertEqual(self.run_it(['va_pos.tga'], {}, {'va_pos.ftex': b'\x0e'})[3], {})
 
 
 class MissingModels(unittest.TestCase):
@@ -505,6 +553,13 @@ class MissingModels(unittest.TestCase):
         self.assertEqual((files[want[1]], files[want[2]]), (big, small))
         self.assertEqual(files[want[0]], s.fmdl_invisible(small))
         self.assertEqual(other[PKG + 'd'], fpkd)
+
+    def test_empty_model_counts_as_missing(self):
+        """Santiago Bernabeu holds front1_demo.fmdl with no bytes."""
+        want = [SCENES + n + '.fmdl' for n in ('center1', 'front1_demo')]
+        other = {PKG: package([(want[0], fmdl()), (want[1], b'')]), PKG + 'd': package([('/Assets/st009.fox2', scene(want))])}
+        s.fill_missing_models(other, 'st009', quiet)
+        self.assertEqual(dict(s.fpk_read(other[PKG]))[want[1]], s.fmdl_invisible(fmdl()))
 
     def test_side_scenes_too(self):
         side = 'Asset/model/bg/st009/scarecrow/#Win/scarecrow_st009.fpk'

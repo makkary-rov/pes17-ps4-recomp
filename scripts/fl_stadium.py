@@ -10,6 +10,7 @@ import argparse
 import collections
 import hashlib
 import io
+import math
 import re
 import struct
 import sys
@@ -126,7 +127,11 @@ def write_ftex(d, datas):
 
 # FTEX formats this game's stadiums use: 0 RGBA8, 2 DXT1, 4 DXT5. Football Life also has 11 (BC7),
 # which this game cannot show: a BC7 pitch texture crashed the match load (guest 0x1a8ec40).
-FTEX_DXT5, FTEX_BC5, FTEX_BC7 = 4, 9, 11
+FTEX_DXT3, FTEX_DXT5, FTEX_BC5, FTEX_BC7 = 3, 4, 9, 11
+# Later games' data in texture files: 12 a colour table of their lighting (33 x 33 x 33), 14 the
+# movement of a waving flag. Nothing in this game reads either.
+FTEX_DATA = (12, 14)
+SIDE_LIMIT = 8192
 
 
 def bc7_to_dxt5(data, w, h):
@@ -149,13 +154,55 @@ def bc5_to_dxt5(data):
     return bytes(out)
 
 
+def dxt3_to_dxt5(data, w, h):
+    """The colour blocks as they are; only the alpha is stored another way."""
+    from PIL import Image
+    alpha = Image.frombytes('RGBA', (w, h), data, 'bcn', 2).getchannel('A')
+    packed = bc3_encode([(0, 0, 0, a) for a in alpha.tobytes()], w, h)
+    return b''.join(packed[i:i + 8] + data[i + 8:i + 16] for i in range(0, len(packed), 16))
+
+
+def even_sides(d, datas):
+    """A compressed picture whose sides are not powers of 2, scaled to the nearest ones, as one
+    DXT1 or DXT5 mip. This game's own stadium textures always have such sides, and some exporters
+    cut the mips of the others short (width x height bytes instead of whole blocks, the data
+    running on), so the picture is read from all the data in a row."""
+    from PIL import Image
+    fmt, w, h, _ = ftex_info(d)
+    code, block = {2: (1, 8), FTEX_DXT3: (2, 16), FTEX_DXT5: (3, 16), FTEX_BC5: (5, 16), FTEX_BC7: (7, 16)}[fmt]
+    full = (w + 3) // 4 * 4, (h + 3) // 4 * 4
+    need = full[0] * full[1] // 16 * block
+    data = b''.join(datas)[:need].ljust(need, b'\0')
+    if fmt == FTEX_BC5:
+        x, y, _ = Image.frombytes('RGB', full, data, 'bcn', code).split()
+        rest = Image.new('L', full, 132)
+        img = Image.merge('RGBA', (rest, y, rest, x))
+    else:
+        img = Image.frombytes('RGBA', full, data, 'bcn', code)
+    size = tuple(min(SIDE_LIMIT, max(4, 1 << round(math.log2(v)))) for v in (w, h))
+    img = Image.merge('RGBA', [c.crop((0, 0, w, h)).resize(size, Image.Resampling.LANCZOS) for c in img.split()])
+    dds = io.BytesIO()
+    img.save(dds, 'DDS', pixel_format='DXT1' if fmt == 2 else 'DXT5')
+    head = bytearray(d[:0x50])
+    struct.pack_into('<3H', head, 8, 2 if fmt == 2 else FTEX_DXT5, *size)
+    head[0x10] = 1
+    return write_ftex(bytes(head), [dds.getvalue()[128:]])
+
+
 def normalise(d):
-    """Rewrite an FTEX in this game's storage: 16 KiB chunks, flagged raw chunks, BC7 and BC5 as DXT5."""
+    """Rewrite an FTEX in this game's storage: 16 KiB chunks, flagged raw chunks, BC7, BC5 and DXT3
+    as DXT5, sides that are powers of 2 (see even_sides)."""
     fmt, w, h, n = ftex_info(d)
     count = n * faces(d)
     datas = [entry_data(d, i) for i in range(count)]
+    if fmt in (2, FTEX_DXT3, FTEX_DXT5, FTEX_BC5, FTEX_BC7) and count == n and (w & (w - 1) or h & (h - 1)):
+        return even_sides(d, datas)
     if fmt == FTEX_BC7:
         datas = [bc7_to_dxt5(datas[i], max(4, w >> (i % n)), max(4, h >> (i % n))) for i in range(count)]
+        d = bytearray(d)
+        struct.pack_into('<H', d, 8, FTEX_DXT5)
+    elif fmt == FTEX_DXT3:
+        datas = [dxt3_to_dxt5(datas[i], max(4, w >> (i % n)), max(4, h >> (i % n))) for i in range(count)]
         d = bytearray(d)
         struct.pack_into('<H', d, 8, FTEX_DXT5)
     elif fmt == FTEX_BC5:
@@ -436,50 +483,65 @@ def fmdl_textures(m):
     return out
 
 
-SHARED = '/Assets/pes16/model/bg/common/'      # this game keeps it in common.cpk, which Sidest cannot add to
+# Folders outside the stadium that models take textures from: the shared one (this game keeps it in
+# common.cpk, which Sidest cannot add to) and the cut scenes' (in files: common/demo/).
+SHARED, DEMO = '/Assets/pes16/model/bg/common/', '/Assets/pes16/demo/'
 
 
 def own_textures(other, textures, tag, stock, find, log=print):
-    """Later games' staff, cameras and benches take textures from a shared folder; those this game's
-    `stock` lacks are left without a picture and flicker. Copy the folder's textures the models name
-    to the stadium (`find` reads the later game) and point the models there."""
+    """Later games' staff, cameras, benches and ad boards take textures from shared folders; those
+    this game's `stock` lacks are left without a picture and flicker. Copy the textures the models
+    name in such a folder to the stadium (`find` reads the pack, then the later game) and point the
+    models there. A folder with a name the stadium uses for another picture gets a folder of its own."""
     own_dir = f'/Assets/pes16/model/bg/{tag}/sourceimages/tga/'
-    have = {k.rsplit('/', 1)[1].lower() for k in textures}
-    added, absent = {}, set()
+    models, wanted = {}, {}
     for key in [k for k in other if k.lower().endswith('.fpk')]:
-        files, changed = [], False
         for path, m in fpk_read(other[key]):
-            folders = {}
             for folder, name, record, at in fmdl_textures(m) if m[:4] == b'FMDL' else ():
-                if folder.lower().startswith(SHARED.lower()) and len(folder) >= len(own_dir):
-                    folders.setdefault((folder, record, at), set()).add(name.rsplit('.', 1)[0])
-            for (folder, record, at), names in folders.items():
-                inner = 'asset/' + folder[len('/Assets/pes16/'):].lower() + '#windx11/'
-                if all(f'{inner}{n.lower()}.ftex' in stock for n in names):
-                    continue
-                for n in names:
-                    file = n.lower() + '.ftex'
-                    if file in added or file in absent:
-                        continue
-                    if file in have:
-                        raise ValueError(f'{n}.ftex is both in the stadium and in {folder}')
-                    d = find(inner + file)
-                    if d is None and inner + file in stock:
-                        d = stock[inner + file]()
-                    if d is None:
-                        absent.add(file)
-                    else:
-                        added[file] = f'Asset/model/bg/{tag}/sourceimages/tga/#windx11/{n}.ftex'
-                        textures[added[file]] = normalise(d)
-                m = bytearray(m)
-                m[at:at + len(folder)] = own_dir.encode() + bytes(len(folder) - len(own_dir))
-                struct.pack_into('<H', m, record + 2, len(own_dir))
-                m, changed = bytes(m), True
-            files.append((path, m))
-        if changed:
+                if folder.lower().startswith((SHARED.lower(), DEMO.lower())) and len(folder) >= len(own_dir):
+                    models.setdefault(key, {}).setdefault(path, set()).add((folder, record, at))
+                    wanted.setdefault(folder, {}).setdefault(name.rsplit('.', 1)[0].lower(), name.rsplit('.', 1)[0])
+    have = {k.lower(): k for k in textures}
+    target, copied, absent = {}, 0, set()
+    for folder, names in sorted(wanted.items()):
+        inner = ('common/' if folder.lower().startswith(DEMO.lower()) else 'asset/') + folder[len('/Assets/pes16/'):].lower() + '#windx11/'
+        if all(f'{inner}{n}.ftex' in stock for n in names):
+            continue
+        found = {}
+        for n, name in names.items():
+            d = find(f'{inner}{n}.ftex') or (stock[f'{inner}{n}.ftex']() if f'{inner}{n}.ftex' in stock else None)
+            if d is None:
+                absent.add(name)
+            elif ftex_info(d)[0] not in FTEX_DATA:
+                d = normalise(d)
+                found[name] = d if ONE_MIP.search(n) else add_mips(d)
+        second = folder[:len(SHARED) - len('common/')] + tag + '/' + folder[len(SHARED):]
+        if folder.lower().startswith(DEMO.lower()):
+            second = f'/Assets/pes16/model/bg/{tag}/demo/sourceimages/tga/'
+        for to in (own_dir, second) if len(second) <= len(folder) else (own_dir,):
+            out = {f'Asset/{to[len("/Assets/pes16/"):]}#windx11/{name}.ftex': d for name, d in found.items()}
+            if all(k.lower() not in have or textures[have[k.lower()]] == d for k, d in out.items()):
+                break
+        else:
+            raise ValueError(f'the textures of {folder} clash with the stadium\'s own')
+        target[folder] = to.encode()
+        for k, d in out.items():
+            if k.lower() not in have:
+                textures[k], have[k.lower()] = d, k
+                copied += 1
+    for key, paths in models.items():
+        files = []
+        for path, m in fpk_read(other[key]):
+            m = bytearray(m)
+            for folder, record, at in paths.get(path, ()):
+                if folder in target:
+                    m[at:at + len(folder)] = target[folder].ljust(len(folder), b'\0')
+                    struct.pack_into('<H', m, record + 2, len(target[folder]))
+            files.append((path, bytes(m)))
+        if files != fpk_read(other[key]):
             other[key] = fpk_write(other[key], files)
-    if added or absent:
-        log(f'{tag}: {len(added)} shared staff and prop textures copied from the later game'
+    if copied or absent:
+        log(f'{tag}: {copied} shared textures copied to the stadium'
             + (f'; not found: {", ".join(sorted(absent))}' if absent else ''))
 
 
@@ -607,6 +669,7 @@ def fill_missing_models(other, tag, log=print):
         if base < 0 or pkg is None:
             continue
         files = fpk_read(pkg)
+        files = [(name, d) for name, d in files if d or not name.lower().endswith('.fmdl')]      # an empty model is none
         names = {name for name, _ in files}
         gone = sorted({path for _, path in fox2_file_ptrs(other[key][base:])
                        if path and path.lower().endswith('.fmdl')} - names)
@@ -901,17 +964,24 @@ SHADERS = {
     'fox3DDF_Blin_LayerBl_SubNorm_MaskUV': ('fox_3ddf_layer_subnorm_maskuv', 'fox3DDF_Blin_LayerBl_SubNorm_MaskUV_LNM'),
     'pes3DFW_Constant_SRGB_Bill': ('pes_3dfw_const_srgb_bill', 'pes3DFW_Constant_SRGB_Bill'),
     'pes3DFW_Glass': ('pes_3dfw_glass', 'pes3DFW_Glass_LNM'),
+    'pes3DFW_Glass_NrmUV': ('pes_3dfw_glass_nrmuv', 'pes3DFW_Glass_NrmUV_LNM'),
+    'fox3DDC_Blin': ('fox_3ddc_basic', 'fox3DDC_Blin_LNM'),
 }
 
 
 # Variants only later games have -> this game's closest one. Each loses one effect (the fine second
-# normal map, the glow, the GGX highlight of a decal), not the material.
+# normal map, the glow, the GGX highlight of a decal, a flag's waving, the glass's mask), not the material.
 LATER_VARIANTS = {
     'fox3DDF_GGX_SubNorm': 'fox3DDF_GGX',
     'fox3DDF_GGX_Emissive': 'fox3DDF_GGX',
     'fox3DDF_GGX_NrmUV_LR': 'fox3DDF_GGX',
     'pes3DDC_Adjust_GGX': 'pes3DDC_Adjust',
     'pes3DDC_Adjust_110_GGX': 'pes3DDC_Adjust_110',
+    'fox3DDF_GGX_SubNorm_LR': 'fox3DDF_GGX',
+    'fox3DDF_GGX_TexAnim_NC': 'fox3DDF_GGX_NC',
+    'fox3DDC_GGX': 'fox3DDC_Blin',
+    'pes3DFW_Glass2': 'pes3DFW_Glass',
+    'pes3DFW_Glass2_NrmUV': 'pes3DFW_Glass_NrmUV',
 }
 
 
@@ -1273,6 +1343,7 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
     textures no model or scene names; shrink textures until the stadium fits `budget`."""
     pack, out = Path(pack), Path(out)
     tag, later = stadium_tag(pack), later and LaterGame(later)
+    first_tag = tag
     files = {f.relative_to(pack).as_posix(): f.read_bytes() for f in sorted(pack.rglob('*'))
              if f.is_file() and f.relative_to(pack).parts[0].lower() != 'addon'}
     if stadium_id and f'st{stadium_id:03d}' != tag:
@@ -1281,14 +1352,17 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
         tag = f'st{stadium_id:03d}'
     place_banners(files, tag, log)
     borrowed = own_paths(files, tag, log) if game else []
-    names = b''.join(d.lower() for k, d in files.items() if k.lower().endswith(('.fpk', '.fpkd')))
+    later_light = re.compile(r'/light_st\d+_a[fr]\.fpkd?$')
+    names = b''.join(d.lower() for k, d in files.items() if k.lower().endswith(('.fpk', '.fpkd')) and not later_light.search(k))
     textures, other, dropped, mipped = {}, {}, 0, 0
     for rel, d in files.items():
-        if not rel.startswith(f'Asset/model/bg/{tag}/') or re.search(r'/light_st\d+_a[fr]\.fpkd?$', rel):
+        if not rel.startswith(f'Asset/model/bg/{tag}/') or later_light.search(rel):
             continue
         if rel.lower().endswith('.ftex'):
             if rel.rsplit('/', 1)[1][:-5].lower().encode() not in names:
                 dropped += 1
+                continue
+            if ftex_info(d)[0] in FTEX_DATA:
                 continue
             textures[rel] = normalise(d)
             if not ONE_MIP.search(rel.rsplit('/', 1)[1].lower()):
@@ -1305,7 +1379,12 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
                 fill_from_game(other, textures, tag, donor_archive(game, tmp, pitch), ('pitch',), log, source=pitch, fill=())
             if later:
                 common = donor_archive(game, tmp, 'common')
-                own_textures(other, textures, tag, {k: partial(common.read, k) for k in common.files}, later.find, log)
+                loose = {k.lower(): d for k, d in files.items() if k.lower().endswith('.ftex')}
+
+                def find(path):
+                    """In the pack, then in the later game, where a name may hold the stadium's first id."""
+                    return loose.get(path) or later.find(path) or later.find(path.replace(tag, first_tag))
+                own_textures(other, textures, tag, {k: partial(common.read, k) for k in common.files}, find, log)
     if mipped:
         log(f'{tag}: smaller mips made for {mipped} textures')
     drop_enlighten(other, tag, log)

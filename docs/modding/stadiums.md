@@ -493,16 +493,28 @@ The tunnel then looked right in a match [V: user, 2026-12-13].
   `own_textures` copies them (30 MB) to the stadium's own folder and points the models there. Stadium now 104.8 MB.
 - Four textures of one prop (`demo/prop/mob_prop_kumade`, a rake) are in neither place.
 
-**Which packs convert** (2026-12-13, trial run of the whole converter on 13 packs and one of two in `common` [V]; only
-Stamford Bridge has been played):
+**Which packs convert** (2026-12-13, the whole converter on the 14 Football Life 26 packs and Old Trafford [V]). All do; only
+Stamford Bridge and Tottenham have been played (Tottenham "near perfect" [V: user, 2026-12-13]). Size after converting (limit set: 180 MB), own tunnel:
 
-- Convert: Stamford Bridge (105 MB), Parc des Princes (138 MB, own walk-out table not handled, one shader pair unknown:
-  `fox3DDC_GGX`), Signal Iduna Park (180 MB after shrinking textures from 147 to 94 MB, no tunnel), Estadio Jose Alvalade.
-- Stop at texture format 12: Aspmyra, Etihad, Bernabeu. At format 14: Anfield, Giuseppe Meazza, San Siro.
-- Stop in the picture decoder ("not enough image data"): Molineux, Sanchez Pizjuan.
-- Stop in `own_textures`, because an ad board texture exists under the same name in the stadium and in `bg/common/ad`:
-  Tottenham (`Export48`), Wanda (`ad_cl_bsm`).
-- A shared texture whose name holds the stadium id (`st_blou2018_band_stNNN`) is not found after an id change.
+| Pack | MB | Textures cut to fit | Own tunnel |
+|---|---|---|---|
+| Stamford Bridge, Tottenham, Parc des Princes | 105, 142, 138 | no | yes |
+| Molineux, Sanchez Pizjuan, Etihad, Aspmyra | 127, 127, 172, 173 | no | no |
+| Wanda, San Siro, Giuseppe Meazza, Bernabeu | 178, 179, 179, 178 | 112 to 96, 111 to 88, 117 to 87, 96 to 72 MB | no |
+| Signal Iduna Park, Anfield | 180, 180 | 148 to 94, 265 to 128 MB | no (older scene layouts) |
+| Estadio Jose Alvalade, Old Trafford | 31, 118 | no | no; 45 and 159 textures of the stands are in no file |
+
+What stopped ten of them at first:
+
+- *Formats 12 and 14* are data: colour tables (33 x 33 x 33) of the later games' lighting, and a waving flag's movement. Left out.
+- *Odd sizes* (529 x 264, 14314 x 512). All 4,253 textures of this game's stadiums have sides that are powers of 2; some exporters
+  also store width x height bytes per mip instead of whole blocks. `even_sides` scales them to the nearest power of 2.
+- *Same name, other picture* in the stadium and a shared folder (Tottenham's `Export48`): the shared folder gets a place of its own.
+- *Pack first:* shared textures are read from the pack's own `common` folders, then from the later game, there also under
+  the stadium's first id. Anfield's stands take 127 from its tunnel's folder.
+- *Materials*, by equal inputs: `fox3DDC_GGX` to `Blin`, `GGX_SubNorm_LR` to `GGX`, `GGX_TexAnim_NC` to `GGX_NC` (flags do not
+  wave), `pes3DFW_Glass2` to `Glass` (its mask is lost). The look of these is not checked [?].
+- DXT3 becomes DXT5 with the same colours; a model of 0 bytes (Bernabeu) counts as missing.
 
 **Which scenes convert:** of the 2,776 scenes in Football Life 26's stadium packs 2,625 convert and 151 are refused, all for
 three older track sizes: type 5 with 440 bytes (119), type 0 with 40 (18) and type 0 with 60 (14) [V]. They are in
@@ -617,6 +629,9 @@ Put aside on 2026-12-13 (user: adding them may bring new problems):
 
 Also open for Football Life packs:
 
+- Tottenham: the printed mat on the grass beside the goal and a patch by the boards flicker, probably because they lie at the
+  same height as the replaced pitch [?]. Minor, put aside by the user. A seated person by the boards is plain red and black;
+  whether that is the right texture is not checked.
 - Only walk-out cameras (`_st000_`) and tunnels are taken from a pack; aerial, view and half-time scenes are not.
 - One pack at a time has its walk-out, because each carries a whole `table_ent.bin`; packs with a table of their own (Etihad,
   Meazza, Paris, San Siro, Bernabeu, Wanda) are not handled.
