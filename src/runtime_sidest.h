@@ -10,6 +10,7 @@
 #define PES_RUNTIME_SIDEST_H
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 
 typedef struct SidestView SidestView;
 
@@ -32,6 +33,10 @@ int64_t sidest_view_size(const SidestView *view);
 /* Positional read in the view; returns bytes read or -errno. A read past the end returns 0. */
 int64_t sidest_view_pread(const SidestView *view, int host_fd, void *buffer, uint64_t size, int64_t offset);
 void sidest_view_free(SidestView *view);
+/* Builds the game's music cue sheet with songs added (pes_music_cue_sheet in runtime_music.h); NULL (the default)
+ * leaves it as it is. Called when an archive that holds the sheet is opened. */
+extern int (*sidest_cue_sheet)(const uint8_t *acb,size_t acb_len,FILE *awb,int64_t awb_off,int64_t awb_len,
+                               char *acb_path,char *awb_path,size_t cap);
 /* One summary line plus the first unmatched override paths, for runtime_file_report. */
 void sidest_report(void);
 #endif

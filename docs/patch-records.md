@@ -30,6 +30,20 @@ This file holds the template and the records (no title patch table is active).
 | Test | The patch engine's tests (`tests/test_title_infra.c`) cover matching, applying and refusing other bytes with synthetic data; the row-specific test was removed with the row. |
 | Status | removed 2026-11-18: an intact archive was restored. Thread dumps also showed the NOP only turned the crash into a hang. |
 
+## P-004: room for more than 32 songs
+
+| Field | Content |
+|---|---|
+| ID | P-004 |
+| Guest address / range | 13 bytes (first instructions) at each of: wrapped 0x155adb0 (playlist loader), 0x13c5310 and 0x12c8ab0 (song queues), 0xcb16b0 (soundtrack screen), 0xcb26b0 (its save); replaced 0x155b040, 0x155b0d0, 0x155b170, 0x155b1f0, 0x155b2a0, 0x155b310, 0x155b3f0, 0x155b470, 0x155b550, 0x155b6a0, 0x155b790, 0x155b960 (the readers of the song table and the two lists) |
+| Function | FUN_0255adb0 reads `common/sound/menu/playlist/Playlist.xml` into a table of 32 songs of 0xD4 bytes (guest 0x4A94C50) and two lists of 32 ids (0x4A966D0); `Num`/`NumContents` above 32 are ignored |
+| Original-bytes hash | c91feb24620ab63f9abfdf8ae09c4e6e5d54a5d8621cfc88ea747cdc6ad5d618 (the 13-byte prologue shared by all but two); 612e494a4ab6666b2b09eb3bb081b6141f2b4eed016929ec4a0fbf9426f42756 (0x155b170); 3b1ed40f2ca2dcc291ede8f59da8f5e61cf01076f1f8d0c739715d82af6907be (0x155b2a0) |
+| Change | After the loader, the table and lists are copied into native ones of 64 and the MP3s of `Sidest/music` appended (guest count at 0x4A94C40 = the total; the guest table is left as read). The twelve readers are native functions with the same results over the bigger table, the same guest lock and state; the data-pack test (0x155b170) never answers yes for an MP3. Before the queues and the screen read the match state's saved choice (+0x15399, 64 names of 32 bytes per list, counts at +0x16399, +0x14d10 = there is one), MP3s not in it and not unticked are added and vanished ones dropped; the screen's save records which MP3s were unticked. The game's cue lookup by name (0x1efb130) writes 0x48 bytes; the replacements give it that much. The wrapped functions run their 13 bytes (pushes and a move) from a trampoline and jump back. Applied only if Sidest/music has songs and all 17 hashes match. |
+| Why (evidence) | Existing Ghidra project (read-only; out/ghidra/music-funcs*.txt, music-xrefs*.txt): the 32 is only this table's size. The saved choice holds 64 names per list, the music player's queue 128 (0x1559e30) and the soundtrack screen 128, so 64 per list needs no save change. |
+| Root cause or workaround | Extension for mods (a fixed limit of the game). |
+| Test | `test_list` and `test_patch` in `tests/test_music.c`: 64 songs through every replaced reader with a fake image, the saved choice and unticking, the jumps and trampolines, and another build refused. The test runs under AddressSanitizer and its lookup writes 0x48 bytes like the game's. |
+| Status | proposed 2026-12-23. First run crashed (two dumps, guest 0x1553c60: rbx overwritten after 0x155b6a0, because the lookup had a 64-byte buffer); fixed the same day; the user confirmed 2026-12-24 that an added MP3 plays in the game. Highlight start and the ticking of new songs not reported yet |
+
 ## Patch engine and observer (src/runtime_patch.h)
 
 `pes_patch_apply` applies an entry only if the SHA-256 of the original bytes at its offset matches the

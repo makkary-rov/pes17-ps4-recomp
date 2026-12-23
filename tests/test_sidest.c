@@ -9,6 +9,38 @@
 #include "sidest_fixture.h"
 
 
+/* A stand-in for the music converter: keeps what it was given and serves two files of its own. */
+static char music_dir[600];
+static int fake_cue_sheet(const uint8_t *acb,size_t acb_len,FILE *awb,int64_t off,int64_t len,char *acb_path,char *awb_path,size_t cap) {
+    char bank[16]={0};
+    if (acb_len!=9 || memcmp(acb,"CUE-SHEET",9) || len!=9 || fseek(awb,(long)off,SEEK_SET) ||
+        fread(bank,1,9,awb)!=9 || strcmp(bank,"WAVE-BANK")) return -1;
+    snprintf(acb_path,cap,"%s/new.acb",music_dir); snprintf(awb_path,cap,"%s/new.awb",music_dir);
+    write_file(acb_path,"NEW-CUE-SHEET",13); write_file(awb_path,"NEW-WAVE-BANK!",14);
+    return 0;
+}
+/* Sidest/music: the cue sheet and the wave bank are both replaced, each made from the other's original entry. */
+static void test_music_pair(const char *root,const char *cpk) {
+    const FxEntry e[]={{"common/sound/menu/acb","bgm_p2p.acb","CUE-SHEET",9},{"common/sound/menu/awb","bgm_p2p.awb","WAVE-BANK",9}};
+    fx_build_entries(cpk,e,2);
+    snprintf(music_dir,sizeof(music_dir),"%s",root);
+    assert(sidest_configure(NULL)==0);
+    sidest_cue_sheet=fake_cue_sheet;
+    int fd=open(cpk,O_RDONLY|O_BINARY); assert(fd>=0);
+    SidestView *v=sidest_view_open(cpk,fd); assert(v);
+    const int64_t total=sidest_view_size(v);
+    unsigned char *img=malloc((size_t)total); assert(img && sidest_view_pread(v,fd,img,(uint64_t)total,0)==total);
+    Utf t; assert(!utf_parse(&t,img+0x810,(size_t)v->mem[0].len));
+    static const char *const want[]={"NEW-CUE-SHEET","NEW-WAVE-BANK!"};
+    for (uint32_t r=0;r<2;++r) {
+        uint64_t size,off;
+        assert(!utf_number(&t,utf_find(&t,"FileSize"),r,&size) && !utf_number(&t,utf_find(&t,"FileOffset"),r,&off));
+        assert(size==strlen(want[r]) && !memcmp(img+0x800+off,want[r],size));
+    }
+    free(img); sidest_view_free(v); close(fd);
+    sidest_cue_sheet=NULL;
+}
+
 int main(void) {
     char root[512];
     assert(make_root(root,sizeof root)==0);
@@ -179,6 +211,7 @@ int main(void) {
     assert(sidest_enabled(NULL,ini)==1 && sidest_enabled("0",ini)==0);
 
     close(fd); free(whole); free(piece);
+    test_music_pair(root,cpk);
     rm_tree(root);
     puts("Sidest: scan rules, load order and archive overlay (patched table, replacement data) PASS");
     return 0;

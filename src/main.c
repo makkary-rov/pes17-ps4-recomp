@@ -12,6 +12,7 @@
 #include "runtime_trace.h"
 #include "runtime_sidest.h"
 #include "runtime_callwatch.h"
+#include "title/cusa04957_music.h"
 #include "gpu/pesgpu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
@@ -1121,6 +1122,7 @@ static void configure_sidest(void) {
         return;
     }
     int n = sidest_configure(dir);
+    if (pes_music_scan(dir) > 0) sidest_cue_sheet = pes_music_cue_sheet; /* the MP3s of Sidest/music */
     if (n > 0) printf("Sidest: %d override file(s) from %s\n", n, dir);
     else if (n < 0) fprintf(stderr, "Sidest: out of memory scanning %s\n", dir);
 }
@@ -1480,6 +1482,14 @@ int main(int argc, char **argv) {
     printf("Guest thread pointer reads: %" PRIu64 " use TEB TLS slot %u\n", patch_tls_reads(segments, ns), runtime_win_tls_slot());
 #endif
     if (!cpu_only) pesgpu_patch_image(image, size);
+    int music = 0;
+    pes_music_songs(&music);
+    if (music) {
+        uint8_t *jumps = allocate(4096);
+        if (pes_music_apply(image, size, jumps)) printf("Sidest: the game's song list takes up to %d songs\n", PES_MUSIC_SLOTS);
+        else printf("Sidest: WARNING: this build of the game cannot take more songs; the MP3s are not listed\n");
+        protect(jumps, 4096, 5);
+    }
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;

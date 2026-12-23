@@ -11,6 +11,7 @@ why, and how to convert content made for other PES versions.
 | [stadiums.md](stadiums.md) | Stadium packs, menu tables, conversion from PES 2018 to 2021 and PC | Loader works; no foreign pack loads yet |
 | [kits.md](kits.md) | Kits: files, definitions, texture format | Football Life kits convert and work in matches; converter `scripts/fl_kits.py` |
 | [teams.md](teams.md) | Team data (`Team.bin`) | A team mod loads in a match |
+| [music.md](music.md) | In-game soundtrack: playlist, audio files, song limit | MP3s from `Sidest/music` play in the game |
 
 ## The game this is
 

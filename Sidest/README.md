@@ -74,6 +74,7 @@ Rules:
 | `commentary` | commentary audio packs |
 | `crowd` | crowd chants, fan audio, banners, flags |
 | `goal-songs` | goal songs and club anthems |
+| `music` | MP3s added to the game's soundtrack (no mod folders needed) |
 | `cinematics` | entrances, pre-match scenes, celebrations, ceremonies |
 | `videos` | intro, menu and highlight videos |
 | `animations` | player animations and motion data |

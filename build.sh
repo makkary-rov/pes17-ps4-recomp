@@ -31,6 +31,7 @@ if [[ -n $windows ]]; then
     threads=()
     libraries=("${libraries[@]/-mwindows/-mconsole}")
     cstd=(-std=gnu11 -D_FILE_OFFSET_BITS=64 -D_WIN32_WINNT=0x0A00)
+    libraries+=(-lmfuuid -lole32) # for the MP3s of Sidest/music (Media Foundation itself is looked up at run time)
 fi
 # GPU library (shadPS4 video core + drivers), built by CMake into out/gpu/libpesgpu.so.
 # PES_PGO: generate (instrumented build that writes pgo/ while the game runs), use, off.
@@ -108,6 +109,8 @@ if [[ ${1:-} == --test ]]; then
     out/sidest-files-test
     "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_stadium.c ${windows:+-lws2_32} "${zlib[@]}" -o out/sidest-stadium-test
     out/sidest-stadium-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror -fsanitize=address "${threads[@]}" -Isrc tests/test_music.c src/runtime_patch.c src/runtime_trace.c ${windows:+-lmfuuid -lole32} -lm -o out/music-test
+    out/music-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_callwatch.c src/runtime_callwatch.c -o out/callwatch-test
     out/callwatch-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_sema.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" "${zlib[@]}" -o out/sema-test

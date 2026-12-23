@@ -347,7 +347,7 @@ int sidest_configure(const char *dir) {
     for (struct dirent *cat;!bad && (cat=readdir(root));) {
         if (cat->d_name[0]=='.' || cat->d_name[0]=='_') continue;
         /* Edit data is applied over the player's edit save, plugins are a later stage. */
-        if (!ci_cmp(cat->d_name,"edit-data") || !ci_cmp(cat->d_name,"plugins")) continue;
+        if (!ci_cmp(cat->d_name,"edit-data") || !ci_cmp(cat->d_name,"plugins") || !ci_cmp(cat->d_name,"music")) continue;
         char cpath[2048];
         if ((size_t)snprintf(cpath,sizeof(cpath),"%s/%s",dir,cat->d_name)>=sizeof(cpath) || !is_dir(cpath)) continue;
         DIR *cd=opendir(cpath);
@@ -1091,6 +1091,53 @@ static Override *generated_for(SidestView *v,const char *key,const Override *mod
     return own(v,name,stadiums ? "(stadium packs: rows added)" : list ? "(stadium packs: ids added)" : "(stadium packs: menu slots added)",out,(int64_t)out_len);
 }
 
+int (*sidest_cue_sheet)(const uint8_t *,size_t,FILE *,int64_t,int64_t,char *,char *,size_t);
+#define CUE_SHEET "common/sound/menu/acb/bgm_p2p.acb"
+#define WAVE_BANK "common/sound/menu/awb/bgm_p2p.awb"
+/* The music cue sheet and its wave bank with the songs of Sidest/music added, made from the archive's pair or a
+ * mod's, for the two rows of the table that hold them. Both are made before any row is patched; left NULL when the
+ * archive has no soundtrack or they cannot be made. */
+static void music_pair(SidestView *v,const Utf *t,int cdir,int cfile,int csize,int cext,int coff,
+                       const char *host_path,int fd,int64_t base,uint32_t row[2],Override *made[2]) {
+    static const char *const want[2]={CUE_SHEET,WAVE_BANK};
+    row[0]=row[1]=UINT32_MAX; made[0]=made[1]=NULL;
+    if (!sidest_cue_sheet) return;
+    for (uint32_t r=0;r<t->nrows;++r) {
+        const char *dir=utf_string(t,cdir,r), *file=utf_string(t,cfile,r);
+        char k[1024];
+        if (!file || (size_t)snprintf(k,sizeof(k),"%s%s%s",dir ? dir : "",dir && *dir ? "/" : "",file)>=sizeof(k)) continue;
+        lowercase(k);
+        for (int i=0;i<2;++i) if (!strcmp(k,want[i])) row[i]=r;
+    }
+    if (row[0]==UINT32_MAX || row[1]==UINT32_MAX) return;
+    const Override *mod[2];
+    for (int i=0;i<2;++i) {
+        char scoped[1100];
+        snprintf(scoped,sizeof(scoped),"@%s/%s",v->name,want[i]);
+        lowercase(scoped);
+        mod[i]=find_override(scoped);
+        if (!mod[i]) mod[i]=find_override(want[i]);
+    }
+    size_t acb_len=0;
+    unsigned char *acb=mod[0] ? read_host(mod[0]->host,&acb_len) : entry_bytes(t,row[0],csize,cext,coff,fd,base,&acb_len);
+    FILE *awb=acb ? fopen(mod[1] ? mod[1]->host : host_path,"rb") : NULL;
+    uint64_t off=0,len=0;
+    int bad=!awb;
+    if (!bad && mod[1]) len=(uint64_t)mod[1]->size;
+    else if (!bad) { bad=utf_number(t,coff,row[1],&off) || utf_number(t,csize,row[1],&len); off+=(uint64_t)base; }
+    char paths[2][1100];
+    int64_t size[2]={0,0};
+    if (!bad) bad=sidest_cue_sheet(acb,acb_len,awb,(int64_t)off,(int64_t)len,paths[0],paths[1],sizeof(paths[0]));
+    if (!bad) bad=!is_file(paths[0],&size[0]) || !is_file(paths[1],&size[1]);
+    if (!bad) for (int i=0;i<2;++i) made[i]=own(v,want[i],paths[i],NULL,size[i]);
+    if (bad || !made[0] || !made[1]) {
+        made[0]=made[1]=NULL; /* one without the other would not match */
+        printf("Sidest: music: the soundtrack of %s cannot be extended\n",v->name);
+    }
+    if (awb) fclose(awb);
+    free(acb);
+}
+
 /* ---- new entries --------------------------------------------------------------------------- */
 /* A file in a mod folder named "@<archive>/<path>" that the archive does not hold becomes a new entry.
  * The table of contents then needs more rows than the file has room for, so a complete new table is
@@ -1225,7 +1272,7 @@ static int has_sibling_folder(const Utf *t,int cdir,const char *path) {
 }
 
 static SidestView *build_view(const char *host_path,int host_fd,int verbose) {
-    if ((!override_total && !pack_total) || !host_path || !ends_with_cpk(host_path)) return NULL;
+    if ((!override_total && !pack_total && !sidest_cue_sheet) || !host_path || !ends_with_cpk(host_path)) return NULL;
     HostStat st;
     if (host_fd<0 || host_fstat(host_fd,&st)) return NULL;
     int64_t real=(int64_t)st.st_size;
@@ -1268,6 +1315,9 @@ static SidestView *build_view(const char *host_path,int host_fd,int verbose) {
     size_t replaced=0;
     int stadium_archives=0; /* the archive keeps Asset/model/bg/stNNN.cpk files */
     uint32_t hit_donor=UINT32_MAX;
+    uint32_t music_row[2];
+    Override *music[2];
+    music_pair(v,&t,cdir,cfile,csize,cext,coff,host_path,host_fd,base,music_row,music);
     for (uint32_t r=0;r<t.nrows;++r) {
         const char *dir=utf_string(&t,cdir,r), *file=utf_string(&t,cfile,r);
         if (!file) continue;
@@ -1285,7 +1335,8 @@ static SidestView *build_view(const char *host_path,int host_fd,int verbose) {
         if (!o) o=find_override(key);
         if (o) claimed[o-overrides]=1;
         for (size_t k=0;!o && k<pack_total;++k) if (!strcmp(key,packs[k]->archive.key)) { o=&packs[k]->archive; pack_seen[k]=1; }
-        Override *made=generated_for(v,key,o,&t,r,csize,cext,coff,host_fd,base);
+        Override *made=r==music_row[0] ? music[0] : r==music_row[1] ? music[1] : NULL;
+        if (!made) made=generated_for(v,key,o,&t,r,csize,cext,coff,host_fd,base);
         if (made) o=made;
         if (!o) continue;
         int64_t rel=cursor-base;
@@ -1396,7 +1447,7 @@ SidestView *sidest_view_open(const char *host_path,int host_fd) { return build_v
 /* The game may stat an archive before opening it; both must report the same size. Cached per path;
  * sidest_configure clears the cache. */
 int64_t sidest_archive_size(const char *host_path,int64_t real_size) {
-    if ((!override_total && !pack_total) || !ends_with_cpk(host_path)) return real_size;
+    if ((!override_total && !pack_total && !sidest_cue_sheet) || !ends_with_cpk(host_path)) return real_size;
     while (__atomic_exchange_n(&busy,1,__ATOMIC_ACQUIRE)) {}
     int64_t result=-1;
     for (size_t i=0;i<used;++i) if (!strcmp(cache[i].path,host_path)) { result=cache[i].size; break; }
