@@ -70,7 +70,7 @@ PICTURE_BITS = ((130, 0), (131, 0), (131, 1), (131, 2), (131, 3), (132, 0), (135
 
 def _picture(q):
     """Depth of field and filter switches: one byte each here, packed in bits in the later games."""
-    return bytes(4) + q[:128] + bytes(q[i] >> bit & 1 for i, bit in PICTURE_BITS) + q[144:156]
+    return q[:2] + bytes(2) + q[2:130] + bytes(q[i] >> bit & 1 for i, bit in PICTURE_BITS) + q[144:156]
 
 
 GROUP = 10      # people the later games fade in and out together; this game's versions of the same scenes have none
@@ -104,10 +104,20 @@ def _older_extra(q):
 
 def _camera(q):
     w = [q[i:i + 4] for i in range(140, 284, 4)]
-    tail = w[0:6] + [bytes([q[165], 0, 0, 0]), bytes(4), b'\0\0' + w[9][:2], w[9][2:] + w[10][:2]] + w[11:27]
+    tail = w[0:6] + [bytes([q[165], 0, q[168], 0]), bytes(4), b'\0\0' + w[9][:2], w[9][2:] + w[10][:2]] + w[11:27]
     # two sets of lens values, interleaved in the later games
     tail += [w[28], w[30], w[32], w[34], w[35], bytes(8), w[29], w[31], w[33]]
     return q[:8] + struct.pack('<I', struct.unpack_from('<H', q, 10)[0]) + q[12:140] + b''.join(tail)
+
+
+def camera_paths(tracks):
+    """[(type, bytes)] with the path of the shot a camera without one names in the later games; here nothing can be named."""
+    shots = {struct.unpack_from('<I', d)[0]: d for kind, d in tracks if kind == 6 and len(d) == 284 and d[12]}
+    out = []
+    for kind, d in tracks:
+        other = shots.get(struct.unpack_from('<H', d, 8)[0]) if kind == 6 and len(d) == 284 and not d[12] else None
+        out.append((kind, d[:12] + other[12:164] + d[164:] if other else d))
+    return out
 
 
 def _same(q):
@@ -251,7 +261,7 @@ def scene_older(d, stock, later=None, name=None, settings=None):
     a file cannot be found or a track is not known."""
     files = bundle_read(d)
     tracks = scene_read(files[0][1])
-    tracks = [(k, track_older(k, t)) for k, t in tracks if not _group_track(k, t)]
+    tracks = [(k, track_older(k, t)) for k, t in camera_paths(tracks) if not _group_track(k, t)]
     kinds = [k for k, _ in tracks]
     if settings and 6 in kinds and 1 not in kinds:
         tracks.insert(1 if kinds[0] == 0 else 0, (1, settings))     # the game's own come second, behind the fade

@@ -12,6 +12,8 @@ why, and how to convert content made for other PES versions.
 | [kits.md](kits.md) | Kits: files, definitions, texture format | Football Life kits convert and work in matches; converter `scripts/fl_kits.py` |
 | [teams.md](teams.md) | Team data (`Team.bin`) | A team mod loads in a match |
 | [music.md](music.md) | In-game soundtrack: playlist, audio files, song limit | MP3s from `Sidest/music` play in the game |
+| [stadiums-native.md](stadiums-native.md) | Loading PES 2021 stadiums without conversion: gaps, proofs, order of work | Own lights work in a match (Camp Nou, 2026-12-25); larger stadiums (P-005), original textures (P-006) and scenes (P-007); original archives are translated by the loader itself, with their aerial opening, walk-out, tunnel and collision; Camp Nou and Allianz Arena confirmed in matches (2026-12-27) |
+| [cinematics.md](cinematics.md) | Cut scenes: parts, counts, conversion | Converts in memory; end scenes not tried in game |
 
 ## The game this is
 

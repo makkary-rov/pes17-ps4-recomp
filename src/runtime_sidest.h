@@ -18,12 +18,19 @@ typedef struct SidestView SidestView;
  * missing or empty, -1 on out-of-memory. Call once before the game starts; a later call replaces the
  * previous scan. */
 int sidest_configure(const char *dir);
+/* The game's folder (the one with dt30_g4.cpk), for stadiums of later games that are translated while they load
+ * (sidest_later.h). Call before sidest_configure. */
+void sidest_game_folder(const char *game);
 /* Kill switch. env_value is getenv("PES_SIDEST") (NULL if unset): "0" turns Sidest off, "1" on, and
  * overrides the ini file. Otherwise the ini file (may be NULL) decides through a line "sidest=0" or
  * "sidest=1". Default: on. */
 int sidest_enabled(const char *env_value, const char *ini_path);
 /* Number of override files from the last scan. */
 size_t sidest_override_count(void);
+/* Size of the largest stadium archive (stNNN.cpk) of the last scan, 0 if none. */
+int64_t sidest_largest_stadium(void);
+/* What the largest scene package (.fpkd under fixdemoobj/) of the last scan needs in the game, 0 if none. */
+int64_t sidest_largest_scene(void);
 /* A view of the archive at host_path (already open read-only as host_fd), or NULL when the file is
  * not a .cpk archive, none of the overrides targets it, or its table cannot be patched. */
 SidestView *sidest_view_open(const char *host_path, int host_fd);

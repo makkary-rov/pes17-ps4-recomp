@@ -129,7 +129,7 @@ def write_ftex(d, datas):
 
 
 # FTEX formats this game's stadiums use: 0 RGBA8, 2 DXT1, 4 DXT5. Football Life also has 11 (BC7),
-# which this game cannot show: a BC7 pitch texture crashed the match load (guest 0x1a8ec40).
+# which this game shows only with the loader's patch P-006 (see plays_as_is).
 FTEX_DXT3, FTEX_DXT5, FTEX_BC5, FTEX_BC7 = 3, 4, 9, 11
 # Later games' data in texture files: 12 a colour table of their lighting (33 x 33 x 33), 14 the
 # movement of a waving flag. Nothing in this game reads either.
@@ -215,6 +215,12 @@ def normalise(d):
     elif fmt not in (0, 2, 4):
         raise ValueError(f'texture format {fmt} is not one this game uses')
     return write_ftex(d, datas)
+
+
+def plays_as_is(d):
+    """The game takes this texture unchanged, with patch P-006 of the loader (BC5, BC7, 64 KiB chunks). Sidest
+    mends the size table of textures whose sides are not powers of 2 (src/sidest_ftex.h)."""
+    return ftex_info(d)[0] in (0, 2, FTEX_DXT3, FTEX_DXT5, FTEX_BC5, FTEX_BC7)
 
 
 def normalise_all(datas):
@@ -911,9 +917,12 @@ OLDER_CLASSES = {
         b'clusterSize', b'simpMaxDistance', b'simpMaxInitialNormalDeviation', b'simpMaxGeneralNormalDeviation',
         b'simpExpansionFactor', b'simpSignificantAreaRatio')}),
 }
+# A model later games leave out of scenes (demoGroup) has a kind for that here: 14 is shown in play only, 15 in
+# scenes only, as this game's own tunnel covers have it.
+DEMO_GROUP, KIND, NOT_IN_SCENES, PLAY_ONLY = strcode(b'demoGroup'), strcode(b'kind'), 6, 14
 # Classes this game does not have: bounce light data and the later games' time of day and shadow settings.
 ENLIGHTEN = {strcode(x) for x in (b'EnlightenProbeSet', b'EnlightenSystemContainer', b'TimeOfDay',
-                                  b'TimeOfDaySettings', b'GrShadowSettings')}
+                                  b'TimeOfDaySettings', b'GrShadowSettings', b'AtmosphericFogParams')}
 ENLIGHTEN_FILES = re.compile(r'\.(sse|caw|pat|puv|rnt|vis)$', re.I)
 # The later games' tunnels keep the exposure in TimeOfDaySettings, under these names behind `game` and
 # `demo`; here it is an entity per group (0 match, 1 cut scenes), in the same units.
@@ -980,6 +989,10 @@ def fox2_older(fox):
             if new != cls or cls == MODEL_ARRAY:
                 struct.pack_into('<H', head, 2, instance)
             struct.pack_into('<HQ', head, 0x1a, version, new)
+            value = lambda d: struct.unpack_from('<H', d, 12)[0]
+            if any(n == DEMO_GROUP and struct.unpack_from('<I', d, value(d))[0] == NOT_IN_SCENES for _, n, d in props):
+                props = [(fixed, n, d[:value(d)] + struct.pack('<I', PLAY_ONLY) + d[value(d) + 4:] if n == KIND else d)
+                         for fixed, n, d in props]
             props = [p for p in props if p[1] not in drop]
             changed, added = True, added or new != cls
         if gone:
@@ -1071,6 +1084,32 @@ def older_skeletons(other, tag, log=print):
 AWAY_SIDES = ((3,), (2,), (1,), (0,), (1, 3), (0, 3), (1, 2), (0, 2))
 
 
+def seat_blocks(d):
+    """[(side, offset of float 2)] of the blocks in a seat layout (audiarea.bin, flagarea.bin)."""
+    blocks = []
+    for sec in struct.unpack_from('<12I', d, 8):
+        if sec:
+            side, _, n = struct.unpack_from('<2BH', d, sec)
+            for area in struct.unpack_from(f'<{n}I', d, sec + 4):
+                blocks += [(side, area + 28 + 0x60 * i + 8) for i in range(struct.unpack_from('<I', d, area + 24)[0])]
+    return blocks
+
+
+def plain_shares(d):
+    """A seat layout without Football Life's marks: it adds 2 or 4 to the home share of some blocks.
+    For the waving flags (flagarea.bin) that is a share of 290% or more here, and the game takes more
+    seats from its list than there are (guest 0x1e3c516)."""
+    if struct.unpack_from('<I', d)[0] >= len(AWAY_SIDES):       # st050's flags have another layout
+        return d
+    out = bytearray(d)
+    for _, block in seat_blocks(d):
+        for at in (block, block + 4):
+            value = struct.unpack_from('<f', d, at)[0]
+            if value >= 2:
+                struct.pack_into('<f', out, at, value - (4 if value >= 4 else 2))
+    return bytes(out)
+
+
 def crowd_ends(d):
     """Crowd layout (audiarea.bin) that only asks for fans its sides have models for.
     Header: 2 u32, then 12 section offsets; a section is side u8, tier u8, area count u16, area
@@ -1080,14 +1119,10 @@ def crowd_ends(d):
     normal match. In a split-crowd match the away end (side 2 when the second header value is set,
     else 3) has no home models and the other end no away models. Asking for a missing kind divides
     by zero (guest 0x1d45dd5). Every stock layout keeps to this; community ones do not."""
+    d = plain_shares(d)
     out = bytearray(d)
     first, second = struct.unpack_from('<2I', d)
-    blocks = []                                             # side, offset of float 2
-    for sec in struct.unpack_from('<12I', d, 8):
-        if sec:
-            side, _, n = struct.unpack_from('<2BH', d, sec)
-            for area in struct.unpack_from(f'<{n}I', d, sec + 4):
-                blocks += [(side, area + 28 + 0x60 * i + 8) for i in range(struct.unpack_from('<I', d, area + 24)[0])]
+    blocks = seat_blocks(d)
 
     def share(at):
         return struct.unpack_from('<f', d, at)[0]
@@ -1111,13 +1146,15 @@ def crowd_ends(d):
 
 
 def fit_crowd(other, tag, log=print):
-    """Apply crowd_ends to the crowd package."""
-    for key in [k for k in other if re.search(r'/audiarea_[^/]*\.fpk$', k.lower())]:
-        files = fpk_read(other[key])
-        new = [(n, crowd_ends(d) if n.lower().endswith('audiarea.bin') else d) for n, d in files]
-        if new != files:
-            other[key] = fpk_write(other[key], new)
-            log(f'{tag}: {key.rsplit("/", 1)[1]}: home and away shares fitted to the crowd models each side has')
+    """Fit the seats of the crowd (crowd_ends) and of the waving flags (plain_shares) to this game."""
+    for part, fit, what in (('audi', crowd_ends, 'home and away shares fitted to the crowd models each side has'),
+                            ('flag', plain_shares, 'marks taken off the home shares')):
+        for key in [k for k in other if re.search(rf'/{part}area_[^/]*\.fpk$', k.lower())]:
+            files = fpk_read(other[key])
+            new = [(n, fit(d) if n.lower().endswith(part + 'area.bin') else d) for n, d in files]
+            if new != files:
+                other[key] = fpk_write(other[key], new)
+                log(f'{tag}: {key.rsplit("/", 1)[1]}: {what}')
 
 
 def fmdl_lod8(m):
@@ -1232,7 +1269,8 @@ OWN_VARIANTS = {v + lnm for lnm in ('', '_LNM') for v in '''
 # The later games' lit materials with a picture that glows on top. This game has none; its screens,
 # windows and lamps are unlit materials that show one picture at a brightness.
 GLOW, GLOW_SCROLL = 'fox3DDF_GGX_Emissive', 'fox3DDF_GGX_Emissive_UVScroll'
-UNLIT = ('fox_3dfw_constant_srgb', 'fox3DFW_ConstantSRGB')
+# That one shows the picture as it is; ConstantSRGB darkens it first (the Allianz Arena's shell was dull with it).
+UNLIT = ('fox_3dfw_constant', 'fox3DFW_Constant')
 
 
 def fmdl_glow(m):
@@ -1276,7 +1314,7 @@ def fmdl_glow(m):
             done[UNLIT] = len(pairs) // 4
             pairs += struct.pack('<HH', *map(index, UNLIT))
         struct.pack_into('<HBBHH', materials, 16 * i + 4, done[UNLIT], 1, 2, len(links) // 4, len(links) // 4 + 1)
-        links += struct.pack('<6H', index('Base_Tex_SRGB'), glow, index('SelfColor'), white, index('SelfColorIntensity'), level)
+        links += struct.pack('<6H', index('Mask_Tex_LIN'), glow, index('SelfColor'), white, index('SelfColorIntensity'), level)
     if not done:
         return None
     out = bytearray(m[:start1])
@@ -2058,7 +2096,7 @@ def own_tunnel(files, folder, tag, archive, log=print, later=None):
     return other
 
 
-def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadium_id=None, later=None):
+def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadium_id=None, later=None, lights=False, as_is=False):
     """Copy the stadium's own folder, the thumbnail, collision and ad files naming it; leave out
     textures no model or scene names; shrink textures until the stadium fits `budget`."""
     pack, out = Path(pack), Path(out)
@@ -2095,7 +2133,11 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
             textures[rel] = d
         else:
             other[rel] = d
-    for rel, d in zip(list(textures), normalise_all(list(textures.values()))):
+    kept = {rel for rel, d in textures.items() if as_is and plays_as_is(d)}
+    if as_is:
+        log(f'{tag}: {len(kept)} textures left as they are, {len(textures) - len(kept)} rewritten')
+    changed = [rel for rel in textures if rel not in kept]
+    for rel, d in zip(changed, normalise_all([textures[rel] for rel in changed])):
         textures[rel] = d
         if not ONE_MIP.search(rel.rsplit('/', 1)[1].lower()):
             new = add_mips(d)
@@ -2110,6 +2152,9 @@ def build(pack, out, budget=BUDGET, log=print, game=None, replace=REPLACE, stadi
                 fill_from_game(other, textures, tag, donor_archive(game, tmp, pitch), ('pitch',), log, source=pitch, fill=())
             if grass:
                 shape_pitch(other, tag, grass, log)
+            if lights:
+                from fl_light import own_lights     # it needs this module
+                own_lights(other, files, tag, log)
             if later:
                 common = donor_archive(game, tmp, 'common')
                 loose = {k.lower(): d for k, d in files.items() if k.lower().endswith('.ftex')}
@@ -2156,8 +2201,11 @@ def main(argv=None):
     p.add_argument('--id', type=int, help='stadium id to give it (1 to 255), when its own (often 9) is taken')
     p.add_argument('--later-game', type=Path, help='folder of the game the pack was made for (Football Life, PES 2021): '
                    'supplies the tunnel textures and animations the pack expects from it')
+    p.add_argument('--own-lights', action='store_true', help="use the pack's lamps and sun (seen in a match: Camp Nou)")
+    p.add_argument('--own-textures', action='store_true', help='leave the textures as they are (needs a loader with P-006; '
+                   'raise --budget-mb with it, or large ones lose their top mip)')
     a = p.parse_args(argv)
-    build(a.pack, a.out, int(a.budget_mb * 1e6), game=a.game, replace=REPLACE + tuple(a.from_game), stadium_id=a.id, later=a.later_game)
+    build(a.pack, a.out, int(a.budget_mb * 1e6), game=a.game, replace=REPLACE + tuple(a.from_game), stadium_id=a.id, later=a.later_game, lights=a.own_lights, as_is=a.own_textures)
 
 
 if __name__ == '__main__':

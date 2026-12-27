@@ -13,6 +13,9 @@
 #include "runtime_sidest.h"
 #include "runtime_callwatch.h"
 #include "title/cusa04957_music.h"
+#include "title/cusa04957_scene_blocks.h"
+#include "title/cusa04957_stadium_block.h"
+#include "title/cusa04957_textures.h"
 #include "gpu/pesgpu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
@@ -1102,6 +1105,7 @@ static int loader_path(char *out, size_t size) {
 #endif
 }
 /* Sidest (the mod folder, docs/sidest-design.md) sits next to the executable; PES_SIDEST_DIR overrides. */
+static int64_t largest_scene; /* P-007: what the largest scene of a mod needs */
 static void configure_sidest(void) {
     char dir[4096];
     const char *env = getenv("PES_SIDEST_DIR");
@@ -1123,6 +1127,11 @@ static void configure_sidest(void) {
     }
     int n = sidest_configure(dir);
     if (pes_music_scan(dir) > 0) sidest_cue_sheet = pes_music_cue_sheet; /* the MP3s of Sidest/music */
+    /* a larger block for stadiums (P-005) must not take the memory the game needs for the rest */
+    const uint32_t stadium_block = pes_stadium_block_size(sidest_largest_stadium());
+    largest_scene = sidest_largest_scene(); /* the same for scenes (P-007) */
+    const uint64_t extra = (uint64_t)(stadium_block - PES_STADIUM_BLOCK) + (uint64_t)PES_SCENE_BLOCKS * (pes_scene_block_size(largest_scene) - PES_SCENE_BLOCK);
+    if (extra) runtime_memory_extra(extra);
     if (n > 0) printf("Sidest: %d override file(s) from %s\n", n, dir);
     else if (n < 0) fprintf(stderr, "Sidest: out of memory scanning %s\n", dir);
 }
@@ -1301,6 +1310,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         runtime_file_configure(app0, user_dir);
+        sidest_game_folder(app0);
         configure_sidest();
         char sfo[4096], id[16]="";
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
@@ -1482,6 +1492,21 @@ int main(int argc, char **argv) {
     printf("Guest thread pointer reads: %" PRIu64 " use TEB TLS slot %u\n", patch_tls_reads(segments, ns), runtime_win_tls_slot());
 #endif
     if (!cpu_only) pesgpu_patch_image(image, size);
+    const int64_t largest_stadium = sidest_largest_stadium();
+    if (largest_stadium > (int64_t)PES_STADIUM_BLOCK) {
+        const uint32_t block = pes_stadium_block_apply(image, size, largest_stadium);
+        printf("Sidest: the largest stadium is %" PRId64 " bytes; the game now takes up to %u\n", largest_stadium, block);
+        if (largest_stadium > (int64_t)block) printf("Sidest: WARNING: stadiums above that size will not load\n");
+    }
+    if (largest_scene > (int64_t)PES_SCENE_BLOCK) {
+        const uint32_t block = pes_scene_blocks_apply(image, size, largest_scene);
+        printf("Sidest: the largest scene around a stadium needs %" PRId64 " bytes; the game now has %u\n", largest_scene, block);
+        if (largest_scene > (int64_t)block) printf("Sidest: WARNING: a match that opens with it may crash\n");
+    }
+    if (sidest_override_count() || largest_stadium) {
+        if (pes_textures_apply(image, size)) printf("Sidest: the game takes PES 2021 textures as they are (BC5, BC7, 64 KB chunks)\n");
+        else printf("Sidest: WARNING: this build of the game cannot take PES 2021 textures\n");
+    }
     int music = 0;
     pes_music_songs(&music);
     if (music) {

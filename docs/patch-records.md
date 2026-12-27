@@ -2,7 +2,7 @@
 # Patch records
 
 Each game-specific patch has one record. Records use new names only ("upstream title" for the game).
-This file holds the template and the records (no title patch table is active).
+This file holds the template and the records. P-005, P-006 and P-007 (stadiums) are active.
 
 | Field | Content |
 |---|---|
@@ -44,11 +44,53 @@ This file holds the template and the records (no title patch table is active).
 | Test | `test_list` and `test_patch` in `tests/test_music.c`: 64 songs through every replaced reader with a fake image, the saved choice and unticking, the jumps and trampolines, and another build refused. The test runs under AddressSanitizer and its lookup writes 0x48 bytes like the game's. |
 | Status | proposed 2026-12-23. First run crashed (two dumps, guest 0x1553c60: rbx overwritten after 0x155b6a0, because the lookup had a 64-byte buffer); fixed the same day; the user confirmed 2026-12-24 that an added MP3 plays in the game. Highlight start and the ticking of new songs not reported yet |
 
+## P-005: room for larger stadiums
+
+| Field | Content |
+|---|---|
+| ID | P-005 |
+| Guest address / range | 0x157393e, 0x1573acd, 0x1573fa0, 5 bytes each |
+| Function | FUN_02573900 and FUN_02573f80 allocate the block that a stadium archive (`stNNN.cpk`) is read into; FUN_02573a10 reads it, with the size as limit |
+| Original-bytes hash | 33af65d7a571c196d0eb01137bc8030a4593f329cb5ae9b6743233c378dd6141 (the two allocations); b483430368723ed60b5b741c5d4ebee0b2b6f2b6a56ef4abefe47f82cb0fadaf (the read) |
+| Change | The size, 190 MiB, becomes that of the largest stadium archive Sidest serves, rounded up to 1 MiB, at most 512 MiB. All three or none. The loader's memory pool (5056 MiB) grows by the same amount. Without a larger stadium nothing changes. |
+| Why (evidence) | 16 of Football Life's own stadiums and 7 of 13 packs are larger, up to 379.5 MiB. The game takes the block at the start, as an allocation of its own (199.1 MiB with a 198.9 MiB stadium installed); at the menu the pool was used up to 4007 MiB (`PES_TRACE=kernel`, 2026-12-25). |
+| Root cause or workaround | Root cause (a fixed limit of the game). |
+| Test | `test_stadium_block` in `tests/test_title_infra.c`, the largest-stadium check in `tests/test_sidest.c`, the pool size in `tests/test_runtime.c`; the game reaches its menu with the larger block. |
+| Status | active 2026-12-27: matches in the unconverted Camp Nou and Allianz Arena confirmed by the user |
+
+## P-006: textures of PES 2021 as they are
+
+| Field | Content |
+|---|---|
+| ID | P-006 |
+| Guest address / range | 33 places, listed with their hashes in `src/title/cusa04957_textures.h`: the unpacking job 0x1a8ec40 (792 bytes), the header check 0x1c21ad0 (26), two reads of a chunk's size 0x1a4671b (5) and 0x1a46c0a (6), the mip loop 0x1c21f46 (88), three tables by file format (0x2972698, 0x2972734, 0x29727c4), sixteen tables and eight constants by internal code (0x29758a0 to 0x2975a80; 0x1ab0dfa to 0x1ab588e), one table by block size (0x2975a08) |
+| Function | FUN_02a8ec40 unpacks texture chunks on the job threads; FUN_02c21ad0 checks for `FTEX` at every open; FUN_02a46180 queues the chunks; FUN_02c21bb0 unpacks a mip at once; FUN_02a442d0, FUN_02a45c80 and FUN_02a4a420 turn the file's format into an internal code; FUN_02ab09c0, 19a0, 2a00, 3570, 43b0, 49c0, 5290 and 5650 turn that into the graphics chip's |
+| Original-bytes hash | in the header file, one per place; all are checked before any is changed |
+| Change | (1) Internal code 0x4003 becomes BC7 (0xfac029, sRGB 0xfac929); the header check turns format 11 into 5, which has that code. (2) Code 0x4005, empty in every table, becomes BC5 with x in alpha and y in green (0x869027); format 9 gets it. (3) A chunk size of 0 means 64 KiB. (4) The job and the mip loop are native functions with a 64 KiB buffer; a chunk that is not zlib data and as long as its content is copied. The machine code pieces sit in the place of the old job. Applied only when Sidest has files. |
+| Why (evidence) | Football Life's Camp Nou has 1,625 chunks of 64 KiB (size field 0) and 110 above 16 KiB, this game's none; the loops subtract the size until nothing is left, so 0 never ends, and the job unpacks into a 16 KiB buffer (an earlier crash at 0x1a8ec40). BC7 has no internal code. Formats 5 to 10 occur in none of this game's textures sampled (stadiums, players, menus). |
+| Root cause or workaround | Extension for mods. |
+| Test | `tests/test_textures.c`: chunks of all three kinds, the job with and without rows, damaged data, and the machine code itself run in a made-up image (header check, sizes, formats 9 and 11, all eight places), another build refused. All 33 hashes match the real program (dry start). |
+| Status | active 2026-12-27: matches in the unconverted Camp Nou and Allianz Arena confirmed by the user |
+
+## P-007: room for larger scenes around a stadium
+
+| Field | Content |
+|---|---|
+| ID | P-007 |
+| Guest address / range | 0x2990580, 16 bytes |
+| Function | FUN_02cab320 (Ghidra 0x2cab320) loads it: number and size of the blocks of `LargeGameBlockGroup` (5 of 28 MiB) and `MediumGameBlockGroup` (17 of 6 MiB) |
+| Original-bytes hash | 0022a706a569eae5e87e914c5a947ed89d119e17f5c59796da19647476f9fc71 |
+| Change | The fourth number, the size of a medium block, becomes what the largest scene package (`.fpkd` under `fixdemoobj/`) Sidest serves needs: its size plus 1 KiB for each thing in it, rounded up to 1 MiB, at most 24 MiB. The other three stay. The loader's memory pool grows by 17 times the difference. Without a larger scene nothing changes. |
+| Why (evidence) | The game builds the things of a package in the same block. When it is full, the allocation gives 0, which guest 0xffd77 writes to: two identical crashes in day matches at the Allianz Arena (dumps of 2026-12-27), whose surroundings have 6,799 things in 2,722,544 bytes since the copies are written (block size in the dump: 0x600000). This game's largest, Camp Nou's with 5,156 things in 2,073,296 bytes, fits, so a thing takes at most 818 bytes. |
+| Root cause or workaround | Root cause (a fixed limit of the game). |
+| Test | `test_scene_blocks` in `tests/test_title_infra.c`, `test_scene_room` in `tests/test_sidest_later.c`; both fail with the size left as it was or the things not counted. In the game: 9,684,720 bytes needed, blocks of 10 MiB, and matches at the Allianz Arena run by night and by day. |
+| Status | active 2026-12-27 (day match confirmed by the user) |
+
 ## Patch engine and observer (src/runtime_patch.h)
 
 `pes_patch_apply` applies an entry only if the SHA-256 of the original bytes at its offset matches the
-record; otherwise the entry is refused, logged (`PES_TRACE=patch`) and changes nothing. The table is data
-and starts empty: no patch is applied until its record above is approved and a test fails without it.
+record; otherwise the entry is refused, logged (`PES_TRACE=patch`) and changes nothing. No patch is
+applied until its record above exists and a test fails without it.
 `pes_observer_sample` is the read-only state observer (`PES_TRACE=title`); it cannot write guest memory.
 Trace subsystems: `PES_TRACE=loader,file,gpu,title,kernel,patch` (default off, read once at startup,
 per-subsystem cap `PES_TRACE_CAP`, output `PES_TRACE_FILE`); `-DPES_NO_TRACE` compiles it out.

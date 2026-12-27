@@ -33,7 +33,8 @@ class Run(unittest.TestCase):
         (d / f'st{number:03d}.fpkd').write_bytes(scene(version))
         return d
 
-    def build(self, root, out, log, game, stadium_id, later):
+    def build(self, root, out, log, game, stadium_id, later, lights=False):
+        self.lights = lights
         self.built.append((root.name, stadium_id, later))
         (out / 'Asset').mkdir(parents=True)
         if self.error:
@@ -48,10 +49,21 @@ class Run(unittest.TestCase):
     def id_of(self, name):
         return (self.sidest / '_converted' / name / 'Asset/id').read_text()
 
-    def test_converted_once(self):
+    def test_with_the_packs_own_lights(self):
         self.pack('Ground', 60)
+        self.run_it()
+        self.assertTrue(self.lights)
+
+    def test_an_original_archive_is_left_to_the_loader(self):
+        d = self.sidest / 'stadiums/Camp/Asset/model/bg'
+        d.mkdir(parents=True)
+        (d / 'st002.cpk').write_bytes(b'CPK ')
+        self.assertEqual((self.run_it(), self.built, self.bad), ([], [], 0))
+
+    def test_converted_once(self):
+        self.pack('Ground', 40)
         self.assertEqual([x for x in self.run_it() if not x.startswith('note')], ['start 1 1 Ground', 'done Ground'])
-        self.assertEqual(self.id_of('Ground'), '60')
+        self.assertEqual(self.id_of('Ground'), '40')
         self.assertFalse((self.sidest / '_converted/.new').exists())
         self.assertEqual(self.run_it(), [])
         self.assertEqual(self.built, [])
@@ -61,8 +73,8 @@ class Run(unittest.TestCase):
         self.assertTrue(self.run_it()[0].startswith('note Some Arena: no stadium model'))
         self.later = Path(self.tmp.name)
         with mock.patch.object(fl_stadium, 'base_tag', lambda pack, later: 'st011' if pack.name == 'Some Arena' else None):
-            self.assertEqual(self.run_it(), ['start 1 1 Some Arena', 'done Some Arena'])
-        self.assertEqual(self.built, [('Some Arena', 11, self.later)])
+            self.assertEqual(self.run_it(), [])
+        self.assertEqual(self.built, [])       # the loader takes it from the later game
 
     def test_packs_for_this_game_are_left_alone(self):
         self.pack('Own', 60, version=2)
@@ -147,6 +159,15 @@ class Run(unittest.TestCase):
         for i in range(s.MENU_ROOM + 1):
             self.pack(f'G{i}', 60 + i, version=2)
         self.assertTrue(self.run_it()[0].startswith(f'note {s.MENU_ROOM + 1} stadiums are switched on'))
+
+
+class Ids(unittest.TestCase):
+    def test_the_menu_shows_ids_up_to_63(self):
+        self.assertEqual(s.pick_id(50, {1}), 50)
+        self.assertEqual(s.pick_id(61, {1}), 2)
+        self.assertEqual(s.pick_id(74, {1, 2}), 3)
+        with self.assertRaises(ValueError):
+            s.pick_id(74, set(range(1, 64)))
 
 
 class LaterGame(unittest.TestCase):

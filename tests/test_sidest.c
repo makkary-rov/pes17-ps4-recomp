@@ -113,6 +113,13 @@ int main(void) {
     assert(!memcmp(piece+0x2000,"REPLACED-A-LONGER",17));
     sidest_view_free(v);
 
+    /* the largest stadium archive decides the size of the game's block for stadiums (P-005) */
+    assert(!sidest_largest_stadium());
+    put_mod(side,"kits/Ball/Asset/model/bg/st009.cpk","A-STADIUM-ARCHIVE");
+    put_mod(side,"kits/Ball/Asset/model/bg/common.cpk","NOT-A-STADIUM-THOUGH-LONGER");
+    sidest_configure(side);
+    assert(sidest_largest_stadium()==17);
+
     /* --- no override for this archive, or none at all --- */
     rm_tree(side); assert(!mkdir(side,0755));
     put_mod(side,"kits/Other/nothing/here.bin","x");

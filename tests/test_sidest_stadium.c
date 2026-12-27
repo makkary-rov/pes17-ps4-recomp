@@ -143,6 +143,56 @@ static void test_walk_out_tables(const char *side,const char *game) {
     assert(sidest_configure(side)>=0); check_table(cpk,four,6);
 }
 
+/* The rows of a later game's stadium as it is: a stadium this game has too gets copies of that one's rows; another one
+ * copies of the default rows it has a scene for, and st002's aerial opening when it has surroundings. Names of its
+ * own take the place of the row's; the game's rows all stay. */
+static void check_later(const char *moment,const char *from,const char *const *have,int n,const EntRow *stock,int rows,const EntRow *want,int wants) {
+    static unsigned char t[8192], w[8192]; Pack p={.id=120,.later=(char *)"x"}; Pack *list[1]={&p}; Override o[8]; char key[8][160];
+    snprintf(p.tag,sizeof(p.tag),"st120"); snprintf(p.from,sizeof(p.from),"%s",from); memset(o,0,sizeof(o));
+    for (int i=0;i<n;++i) { snprintf(key[i],sizeof(key[i]),"@dt12_ps4.cpk/common/demo/fixdemo/%s/cut_data/%s",moment,have[i]); o[i].key=key[i]; }
+    Override *os=overrides; Pack **ps=packs; const size_t on=override_total, pn=pack_total;
+    overrides=o; override_total=(size_t)n; packs=list; pack_total=1;
+    size_t len=0; unsigned char *out=later_rows(t,ent_table(t,stock,rows),moment,&len);
+    overrides=os; override_total=on; packs=ps; pack_total=pn;
+    if (!wants) { assert(!out); return; }
+    const size_t wn=ent_table(w,want,wants); assert(out && len==wn && !memcmp(out,w,wn)); free(out);
+}
+/* The menu has room for 40 stadiums and writes a 41st over the first. */
+static void test_menu_room(void) {
+    static unsigned char rows[39*STADIUM_ROW]; for (int i=0;i<39;++i) rows[i*STADIUM_ROW+4]=(unsigned char)(i+1);
+    Pack a={.id=50}, b={.id=51}; Pack *two[2]={&a,&b}; snprintf(a.name,sizeof(a.name),"First"); snprintf(b.name,sizeof(b.name),"Second");
+    Pack **ps=packs; const size_t pn=pack_total; packs=two; pack_total=2;
+    size_t len, out_len, n; int zipped; unsigned char *raw=wrap((const unsigned char *)"\0\1\1",rows,sizeof(rows),1,&len), *out=patch_stadium_table(raw,len,&out_len);
+    packs=ps; pack_total=pn;
+    unsigned char *got=out ? unwrap(out,out_len,&n,&zipped) : NULL; assert(got && n==40*STADIUM_ROW && got[39*STADIUM_ROW+4]==50);
+    free(got); free(out); free(raw);
+}
+static void test_later_rows(void) {
+    char moment[16];
+    assert(scene_moment("common/demo/fixdemo/goal/table_goal.bin",moment) && !strcmp(moment,"goal"));
+    assert(!scene_moment("common/demo/fixdemo/goal/table_ent.bin",moment) && !scene_moment("common/demo/fixdemo/goal/cut_data/a.fdc",moment));
+    const EntRow stock[]={{0,0,0,"ent_009_st000_cam.fdc"},{0,2,0,"ent_009_st002_cam.fdc"},{0,0,1,"ent_obj_stadiumbg_st000_df.fdc"},{0,2,1,"ent_obj_stadiumbg_st002_df.fdc"},{1,2,0,"ent_007_passage03_obj_ucl.fdc"}};
+    const char *const own[]={"ent_009_st120_cam.fdc","ent_obj_passage_st120.fdc"};
+    const EntRow both[]={stock[0],stock[1],{0,120,0,"ent_009_st120_cam.fdc"},stock[2],stock[3],{0,120,1,"ent_obj_stadiumbg_st002_df.fdc"},stock[4],{1,120,0,"ent_obj_passage_st120.fdc"}};
+    check_later("ent","st002",own,2,stock,5,both,8);
+    const char *const other[]={"ent_009_st120_cam.fdc","ent_obj_stadiumbg_st120_df.fdc"}; /* st055, which this game lacks */
+    const EntRow lone[]={stock[0],{0,120,0,"ent_009_st120_cam.fdc"},stock[1],stock[2],stock[3],{0,120,1,"ent_obj_stadiumbg_st120_df.fdc"},stock[4]};
+    check_later("ent","st055",other,2,stock,5,lone,7);
+    check_later("ent","st055",NULL,0,stock,5,NULL,0); /* nothing of its own: the defaults play without rows */
+    /* a stadium this game has without an aerial opening, which the later game has: condition 0 only */
+    const EntRow plain[]={{0,2,0,"ent_obj_stadiumbg_st002_nf.fdc"},{0,11,0,"ent_001_view_st011_cam.fdc"},{0,2,1,"ent_obj_stadiumbg_st002_df.fdc"},{0,11,1,"ent_001_view_st011_cam.fdc"}};
+    const char *const night[]={"ent_obj_stadiumbg_st120_nf.fdc"};
+    const EntRow flown[]={plain[0],{0,120,0,"ent_obj_stadiumbg_st120_nf.fdc"},plain[1],plain[2],plain[3],{0,120,1,"ent_001_view_st011_cam.fdc"}};
+    check_later("ent","st011",night,1,plain,4,flown,6);
+    /* its surroundings, but only st002 has the camera: that one would fly elsewhere */
+    const EntRow alone[]={{0,2,0,"ent_016_wait_st002_cam_nf.fdc"},{0,11,0,"ent_001_view_st011_cam.fdc"}}; const char *const wait[]={"ent_obj_stadiumbg_st120_nf.fdc"};
+    const EntRow kept[]={alone[0],alone[1],{0,120,0,"ent_001_view_st011_cam.fdc"}};
+    check_later("ent","st011",wait,1,alone,2,kept,3);
+    const EntRow goal[]={{0,0,0,"goal_ins_st029_home_A.fdc"},{0,0,1,"goal_ins_st029_tv.fdc"},{1,0,0,"goal_ins_st_Offset_A.fdc"}}; const char *const cams[]={"goal_st120_home_g4.fdc"};
+    const EntRow goals[]={goal[0],{0,120,0,"goal_st120_home_g4.fdc"},goal[1],goal[2]};
+    check_later("goal","st055",cams,1,goal,3,goals,4);
+}
+
 /* A scene with one StadiumModel entity of the given version. */
 static void put_scene(const char *side,const char *pack,int version) {
     unsigned char d[64]={0}; char path[1024];
@@ -173,7 +223,106 @@ static void test_converted(void) {
     assert(pack_total==1 && !strcmp(packs[0]->name,"Deep"));
     sidest_configure(""); rm_tree(root);
 }
+/* Sidest/_maps/stadiums.txt (written by the launcher): the team's row of Team.bin gets the pack's stadium id as its
+ * home stadium (u16 at 16), in the game's table and in a mod's replacement of it alike. */
+static void test_home_teams(const char *side,const char *game) {
+    enum { ROW=1400 };
+    static unsigned char rows[3*ROW];
+    const unsigned team[3]={101,108,109}, home[3]={1,2,9};
+    for (int i=0;i<3;++i) { put_le32(rows+i*ROW+8,team[i]); rows[i*ROW+16]=(unsigned char)home[i]; rows[i*ROW+18]=0x84; }
+    size_t tl=0; unsigned char *table=wesys(rows,sizeof rows,&tl); assert(table);
+    char cpk[700]; snprintf(cpk,sizeof(cpk),"%s/teams.cpk",game);
+    const FxEntry entries[1]={{"common/etc/pesdb","Team.bin",table,tl}};
+    fx_build_entries(cpk,entries,1);
+    for (int with_mod=0;with_mod<2;++with_mod) {
+        rm_tree(side); assert(!mkdir(side,0755));
+        put_mod(side,"stadiums/Anfield/Asset/model/bg/st004/#Win/st004.fpk","MODEL-FOUR");
+        put_mod(side,"_maps/stadiums.txt","# written by the launcher\nteam 101 = anfield\nteam 109 = Anfield\nteam 108 = Nobody\nteam x = Anfield\n");
+        if (with_mod) {
+            rows[ROW+20]=0x55; /* the mod's own change stays */
+            size_t ml=0; unsigned char *mod=wesys(rows,sizeof rows,&ml); assert(mod);
+            put_bytes(side,"teams/Names/common/etc/pesdb/Team.bin",mod,ml);
+            free(mod);
+        }
+        assert(sidest_configure(side)>=0);
+        int fd=open(cpk,O_RDONLY|O_BINARY); assert(fd>=0);
+        SidestView *v=sidest_view_open(cpk,fd); assert(v);
+        int64_t total=sidest_view_size(v);
+        unsigned char *img=malloc((size_t)total); assert(img && sidest_view_pread(v,fd,img,(uint64_t)total,0)==total);
+        uint64_t off,size; size_t n; int zipped;
+        assert(cpk_find(img,"common/etc/pesdb","Team.bin",&off,&size));
+        unsigned char *out=unwrap(img+off,(size_t)size,&n,&zipped); assert(out && n==sizeof rows);
+        assert(out[16]==4 && out[17]==0 && out[18]==0x84);          /* 101 -> the pack's stadium */
+        assert(out[ROW+16]==2);                                     /* its pack is not there: unchanged */
+        assert(out[2*ROW+16]==4);
+        assert(out[ROW+20]==(with_mod ? 0x55 : 0));
+        free(out); free(img); sidest_view_free(v); close(fd);
+    }
+    sidest_configure(NULL);
+    free(table);
+    assert(!unlink(cpk));
+}
+
+/* A DXT1 texture of w x h whose table counts w*h/2 bytes per mip while the pictures run on in whole blocks; byte i of
+ * the run is i*7>>3. Packed in pieces of `cut` bytes, every third one stored as it is, without the mark. */
+#define ODD_BYTE(i) ((unsigned char)((i)*7>>3))
+static size_t odd_texture(unsigned char *out,uint32_t w,uint32_t h,int mips,uint32_t cut,int fmt) {
+    memset(out,0,0x40+16*(size_t)mips); memcpy(out,"FTEX",4);
+    ftex_put16(out+8,(uint32_t)fmt); ftex_put16(out+10,w); ftex_put16(out+12,h); ftex_put16(out+14,1); out[16]=(unsigned char)mips; out[0x1c]=1;
+    uint32_t at=0x40+16*(uint32_t)mips, run=0, piece=0;
+    for (int m=0;m<mips;++m) {
+        const uint32_t W=w>>m ? w>>m : 1, H=h>>m ? h>>m : 1, size=W*H*(fmt==2 ? 8 : 16)/16, rows=(size+cut-1)/cut;
+        unsigned char *row=out+0x40+16*m; uint32_t pos=8*rows;
+        for (uint32_t i=0;i<rows;++i,++piece) {
+            const uint32_t n=i+1<rows ? cut : size-cut*i;
+            unsigned char *plain=malloc(n); assert(plain);
+            for (uint32_t k=0;k<n;++k) plain[k]=ODD_BYTE(run+k);
+            uLongf got=compressBound(n);
+            if (piece%3==2) { memcpy(out+at+pos,plain,n); got=n; }
+            else assert(compress(out+at+pos,&got,plain,n)==Z_OK && got!=n);
+            ftex_put16(out+at+8*i,(uint32_t)got); ftex_put16(out+at+8*i+2,n); ftex_put32(out+at+8*i+4,pos);
+            pos+=(uint32_t)got; run+=n; free(plain);
+        }
+        ftex_put32(row,at); ftex_put32(row+4,size); ftex_put32(row+8,pos); row[12]=(unsigned char)m; ftex_put16(row+14,rows);
+        at+=pos;
+    }
+    return at;
+}
+/* Every kept mip has whole blocks, and the bytes that belong there. Returns how many mips there are. */
+static int check_mended(const unsigned char *d,size_t n) {
+    uint32_t run=0;
+    for (int m=0;m<d[16];++m) {
+        const unsigned char *row=d+0x40+16*m; const uint32_t table=ftex_u32(row), rows=ftex_u16(row+14); uint32_t size=0;
+        assert(ftex_u32(row+4)==ftex_mip_size(d,m) && row[12]==m && table+ftex_u32(row+8)<=n);
+        for (uint32_t i=0;i<rows;++i) {
+            const unsigned char *c=d+table+8*i; const uint32_t off=ftex_u32(c+4)&0x7fffffff;
+            uint32_t part=ftex_u16(c+2); if (!part) part=0x10000;
+            unsigned char *plain=malloc(part); uLongf got=part;
+            assert(plain && table+off+ftex_u16(c)<=n);
+            if (ftex_u32(c+4)>>31 || uncompress(plain,&got,d+table+off,ftex_u16(c))!=Z_OK) memcpy(plain,d+table+off,part);
+            for (uint32_t k=0;k<part;++k) assert(plain[k]==ODD_BYTE(run+k) || !plain[k]);
+            assert(plain[0]==ODD_BYTE(run) || (m==d[16]-1 && i && i==rows-1)); /* only the end may be filled with 0 */
+            free(plain); run+=part; size+=part;
+        }
+        assert(size==ftex_u32(row+4));
+    }
+    return d[16];
+}
+static void test_odd_textures(void) {
+    unsigned char *d=malloc(4<<20); assert(d);
+    size_t len=0, n=odd_texture(d,530,530,10,16384,2);
+    assert(ftex_is_short(d,n));
+    unsigned char *made=ftex_mend(d,n,&len); assert(made && check_mended(made,len)==3); /* of the fourth too much is missing */
+    assert(!ftex_is_short(made,len)); free(made);
+    assert(!ftex_mend(d,n/2,&len));                        /* a file cut in half */
+    n=odd_texture(d,96,256,9,1000,4); made=ftex_mend(d,n,&len); assert(made && check_mended(made,len)==5); free(made); /* one byte of the fifth is missing */
+    n=odd_texture(d,1022,512,1,16384,2); made=ftex_mend(d,n,&len); assert(made && check_mended(made,len)==1); free(made); /* the end of the only one is missing */
+    n=odd_texture(d,256,128,8,16384,4); assert(!ftex_is_short(d,n));  /* powers of 2: as it is */
+    n=odd_texture(d,1920,1080,1,16384,4); assert(!ftex_is_short(d,n)); /* whole blocks already */
+    free(d);
+}
 int main(void) {
+    test_odd_textures();
     (void)fx_build_archive;
     test_converted();
     char root[512];
@@ -215,6 +364,9 @@ int main(void) {
     /* '_' against a letter: the order where a byte-wise sort and the game's differ */
     put_mod(side,"stadiums/Anfield/Asset/model/bg/st004/sourceimages/#windx11/st004_a.ftex","UNDERSCORE");
     put_mod(side,"stadiums/Anfield/Asset/model/bg/st004/sourceimages/#windx11/st004df_LUT.ftex","LETTERS");
+    unsigned char *odd=malloc(1<<20); assert(odd);
+    put_bytes(side,"stadiums/Anfield/Asset/model/bg/st004/sourceimages/#windx11/odd.ftex",odd,odd_texture(odd,530,530,10,16384,2));
+    free(odd);
     put_mod(side,"stadiums/Anfield/Asset/model/bg/common/pitch/shared.ftex","shared: not used");
     put_mod(side,"stadiums/Anfield/Asset/model/bg/common/ad/#Win/ad_st004_normal.fpk","ADBOARD");
     put_mod(side,"stadiums/Anfield/Asset/model/bg/st009/sourceimages/crowd_st004.ftex","CROWD");
@@ -229,7 +381,7 @@ int main(void) {
     put_mod(side,"stadiums/Anfield/@stad.cpk/common/demo/ent_st004_obj.fdc","OBJ");
     put_mod(side,"stadiums/Anfield/@stad.cpk/common/demo/ent_st004p2_cam.fdc","CAM");
     assert(sidest_configure(side)==3);  /* the thumbnail and the two above are ordinary overrides */
-    assert(pack_total==1 && packs[0]->id==4 && packs[0]->count==9 && packs[0]->ignored==5);
+    assert(pack_total==1 && packs[0]->id==4 && packs[0]->count==10 && packs[0]->mended==1 && packs[0]->ignored==5);
 
     int fd=open(cpk,O_RDONLY|O_BINARY); assert(fd>=0);
     SidestView *v=sidest_view_open(cpk,fd); assert(v);
@@ -281,6 +433,8 @@ int main(void) {
     assert(noff%0x800==0);
     assert(toc_sorted(nested));
     assert(cpk_find(nested,"Asset/model/bg/st004/sourceimages/#windx11","st004df_LUT.ftex",&noff,&nsize) && nsize==7 && !memcmp(nested+noff,"LETTERS",7));
+    assert(cpk_find(nested,"Asset/model/bg/st004/sourceimages/#windx11","odd.ftex",&noff,&nsize) && check_mended(nested+noff,nsize)==3);
+    unsigned char mid[100]; assert(sidest_view_pread(v,fd,mid,100,(int64_t)(off+noff)+70001)==100 && !memcmp(mid,nested+noff+70001,100));
     /* The stadium's files elsewhere under Asset/model/bg keep their path; ad boards also go where this game looks. */
     assert(cpk_find(nested,"Asset/model/bg/common/ad/#Win","ad_st004_normal.fpk",&noff,&nsize) && nsize==7 && !memcmp(nested+noff,"ADBOARD",7));
     assert(cpk_find(nested,"Asset/model/bg/st004/ad/#Win","ad_st004_normal.fpk",&noff,&nsize) && nsize==7 && !memcmp(nested+noff,"ADBOARD",7));
@@ -319,7 +473,8 @@ int main(void) {
     put_mod(side,"other/Cutscenes/common/demo/fixdemo/ent/cut_data/ent_audi_middleidle.fdc","shared cutscene");
     assert(sidest_configure(side)==1);
 
-    test_walk_out_tables(side,game);
+    test_home_teams(side,game);
+    test_later_rows(); test_menu_room(); test_walk_out_tables(side,game);
 
     sidest_configure(NULL);
     rm_tree(root);

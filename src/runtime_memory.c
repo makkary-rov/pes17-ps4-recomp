@@ -24,15 +24,23 @@
 #endif
 /* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. PES_DMEM_MB raises it (the resolution
  * patches above 1080p need about 4 GiB more; run.sh sets it). */
+static uint64_t pool_size, pool_extra;
 static uint64_t pool_size_bytes(void) {
-    static uint64_t size;
+    uint64_t size = pool_size;
     if (!size) {
         const char *env = getenv("PES_DMEM_MB");
         uint64_t mb = env ? strtoull(env, NULL, 10) : 0;
         if (mb < 5056 || mb > 16384) mb = 5056;
-        size = mb * 1024 * 1024;
+        size = pool_size = mb * 1024 * 1024 + pool_extra;
     }
     return size;
+}
+/* Room for something the mods make larger, on top of the size above. Before the game's memory is set up;
+ * returns 0 when that is too late. */
+int runtime_memory_extra(uint64_t bytes) {
+    if (pool_size) return 0;
+    pool_extra = (bytes + 0xFFFFF) & ~UINT64_C(0xFFFFF);
+    return 1;
 }
 #define POOL_SIZE pool_size_bytes()
 #define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
@@ -452,7 +460,12 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     int slot = -1;
     for (int i=0; i<LIMIT; ++i) if (!blocks[i].used) { slot=i; break; }
     for (;;) {
-        if (slot<0 || start > end || size > end-start) { write_unlock(); return NO_SPACE; }
+        if (slot<0 || start > end || size > end-start) {
+            const uint64_t used = live_bytes;
+            write_unlock();
+            printf("Runtime: no room for %" PRIu64 " bytes of direct memory (%" PRIu64 " of %" PRIu64 " in use)\n", size, used, POOL_SIZE);
+            return NO_SPACE;
+        }
         int overlap = 0;
         for (int i=0; i<LIMIT; ++i) {
             Block b = blocks[i];
@@ -469,7 +482,7 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     ensure_chunks(start,size);
     ++allocations; live_bytes += size;
     write_unlock();
-    if (pes_trace_enabled(PES_TRACE_KERNEL)) printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
+    if (pes_trace_enabled(PES_TRACE_KERNEL)) printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d, up to 0x%" PRIx64 "\n", start, size, type, (uint64_t)high);
     return 0;
 }
 static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {

@@ -133,7 +133,7 @@ The only table consumer that reads `Stadium.bin` (table 112) is Ghidra `0x3258d2
 
 | Finding | Consequence |
 |---|---|
-| The stadium id is passed as a **single byte** (0 to 255). [V] | A new stadium id must be 255 or less (this reader only; the 14-bit rule from section 4.4 is the wider limit). The highest id used today is 50. |
+| The stadium id is passed as a **single byte** (0 to 255). [V] | A new stadium id must be 255 or less for this reader. **The menu is stricter (2026-12-25): 6 bits, so 63 or less, and 40 stadiums in all** (guest 0x15bdbb0, 0x15bd950, 0x1595b70). The highest id used today is 50. |
 | A stadium must be in **both** `Stadium.bin` and `data_st_list.bin`. Without the list entry the game substitutes stadium 29; without the row the name lookup finds nothing (this is the id 48 case: listed, no row). [V] | Adding a stadium means one row, one list id and one `stNNN` asset set (section 3). All three are file edits, none needs a code patch. |
 | No fixed array of 28 or 29 stadiums appears in this reader. [V for this function] | The row count is not capped here. |
 

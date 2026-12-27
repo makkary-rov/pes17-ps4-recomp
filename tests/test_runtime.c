@@ -357,6 +357,12 @@ static void test_libc_startup_kernel_contracts(void) {
     assert(np_score && np_score()==(int32_t)0x80550006);
 }
 int main(int argc,char **argv) {
+    /* room for a larger stadium block, on top of the console's 5056 MiB, until the memory is in use */
+    if (!getenv("PES_DMEM_MB")) {
+        assert(runtime_memory_extra(9*1048576+1));
+        uint64_t (__attribute__((sysv_abi)) *memory_size)(void)=(uint64_t (__attribute__((sysv_abi)) *)(void))runtime_memory_resolve("pO96TwzOm5E#p#J");
+        assert(memory_size()==UINT64_C(5066)*1048576 && !runtime_memory_extra(1) && memory_size()==UINT64_C(5066)*1048576);
+    }
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#q#q",0)==0);
     runtime_start(1);
     test_libc_startup_kernel_contracts();

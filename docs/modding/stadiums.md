@@ -19,7 +19,10 @@ another game version has rendered a match yet. Loader: `src/runtime_sidest.c`; t
 | Entrance cutscenes | `common/demo/fixdemo/ent/cut_data/*.fdc` (some named `..._stNNN_...`) | `dt12_ps4.cpk` | [V] |
 
 Stadium id N uses `stNNN` (three digits): picking id 9 makes the game read `st009.cpk` and
-`hit/stadium/st009/` [V]. Ids run 1 to 255 in the loader; the stock list has 29 ids up to 50, id 48
+`hit/stadium/st009/` [V]. **The menu shows ids up to 63 only**: its
+table keeps an id in 6 bits (guest 0x15bdbb0 writes, 0x15bd950 reads), so 120 becomes 56 and is dropped [V, code; st062 and
+st063 were played, st120 did not appear, user 2026-12-25]. It has room for 40 stadiums, 28 of them its own; a 41st would be
+written over the first (guest 0x1595b70) [V, code], so Sidest leaves it out. The stock list has 29 ids up to 50, id 48
 listed without a row. Free ids are any not in `data_st_list.bin`. Note that **st009** is used by most
 community packs for later games (see conversion), and this game ships stock files for st009 (its
 collision file, for one) although st009 is not in the list, so a pack on st009 mixes with them.
@@ -38,7 +41,7 @@ Paths are `Asset/model/bg/stNNN/<part>/...`. Stock st001 for reference [V]:
 | others | `cheer`, `effect`, `staff`, `standsFlag`, `tv`, `ad`, `big_flag`, `scarecrow` |
 
 `df`/`dr`/`nf`/`nr` are the four conditions: day or night, fine or rain [I, community naming].
-The largest stock stadium, st002, is 148 MB with 384 files.
+The largest stock stadium, st024, is 189 MB (180.4 MiB); st002 is 148 MB with 384 files.
 
 ## Table formats
 
@@ -149,7 +152,7 @@ changes none has been seen in a match).**
 
 | Pack | Made for | Result | Cause |
 |---|---|---|---|
-| Anfield (st004, 481 MB) | PES 2021 / Football Life | In the picker; crashes on load | Too large: the game loads a stadium archive whole into a block of about 192 MiB (0xBF00000 read before the overflow) [V]. Converted with `scripts/fl_stadium.py`: loads whole, then the crash at guest 0x27d2b3d (below) |
+| Anfield (st004, 481 MB) | PES 2021 / Football Life | In the picker; crashes on load | Too large: the game loads a stadium archive whole into a block of 190 MiB (0xBE00000, see [stadiums-native.md](stadiums-native.md)) [V]. Converted with `scripts/fl_stadium.py`: loads whole, then the crash at guest 0x27d2b3d (below) |
 | London Stadium (st009, 66 MB) | PES 2019 | In the picker; whole archive read; crashes before the first frame | See below |
 | Stadio Giuseppe Sinigaglia (st250) | PES 2017 **PC** (DX9) | Not detected | Old PC layout `common/bg/model/bg/...`, `.model`/`.mtl`/`.dds`; not a Fox pack [V] |
 
@@ -337,6 +340,17 @@ A does not match where the away fans are (Wembley has A = 1 but away blocks on s
 London has one stray away block on side 3, its dump: group 0, 0.179). This is also what London's own
 layout crashed on at step 1 above. The converter (`crowd_ends`) picks A to fit, and changes only shares
 that still ask for a missing kind; all 26 stock layouts pass through unchanged.
+
+**Marked shares and the crash at 0x1e3c516 (2026-12-24)** [V]. Football Life adds 2 or 4 to the home share (floats 2 and 3)
+of some blocks: its Camp Nou has 4.957 where this game's has 0.957 for the same seats. No stock layout of this game has a share above 1.
+What the marks mean there is not known [?]. The waving flags have their own file with the same layout,
+`standsflag/#Win/flagarea_stNNN.fpk` (`flagarea.bin`; only st050's is laid out otherwise), and **that one crashes**: FUN_02e3bd10
+(guest 0x1e3bd10) lists the places in a block, shuffles them and takes `(share - 0.6) / 0.4 * 0.85 + 0.15` of them, without a limit.
+Two dumps have a rate of 9.26 (share 4.957) and 11 places, so it takes 103, reads past the list and uses what it finds as an index.
+First only `audiarea.bin` was cleaned, and it crashed again with the same numbers.
+Marked `flagarea.bin`: Football Life's st002 and st011 only. Marked `audiarea.bin`: those, st016, Parc des Princes, Bernabeu, Tottenham,
+Aspmyra and Ramon Sanchez Pizjuan; converted Paris, Bernabeu and Tottenham play with it, so there it seems harmless.
+`plain_shares` takes the marks off both.
 
 ### Textures without smaller mips
 
@@ -810,7 +824,7 @@ The stadium's TV/condition setup (FUN_032d8580, case 6 -> FUN_032d75a0) loads, t
 file system (so files inside `.fpk` packages count): `model/bg/tv/<name>...`,
 `model/bg/draw_parameter/<name>/draw_parameter<cond>`, `<dir>tv_condition.xml`, and
 `/Assets/pes16/model/bg/<st>/.../<template>.json`; on failure it stores 0 (`node+0x190`). Old-tree
-notes tie the empty listener to that failure. No stock archive holds a `tv_condition.xml` or
+notes tie the empty listener to that failure. (Corrected 2026-12-24: the game's `common.cpk` does hold them, for 34 stadiums.) No stock stadium archive holds a `tv_condition.xml` or
 `draw_parameter` file, so stock stadiums take another branch; which input sends a converted
 stadium down the failing one is not known yet [?]. Ruled out: lights, ad boards, textures, size.
 
@@ -851,8 +865,8 @@ Also open for Football Life packs:
 - Of the converted aerial openings Santiago Bernabeu's (st021) and Anfield's (st004) have been seen in the game.
 - Loading up to the tunnel takes about 50 s, one file at a time; a stock tunnel has not been timed to compare.
 - GPU resets at the match menu: cause unknown.
-- Automatic conversion ("Conversion at game start"): the remaining packs tried in matches; more than 14 extra stadiums
-  (StadiumOrder.bin has 57 free entries, a stadium takes 4).
+- Automatic conversion ("Conversion at game start"): the remaining packs tried in matches; more than 12 extra stadiums
+  (the game keeps 40 stadiums, 28 of them its own).
 - A pack's own stadium light (`af/ar`) and mowing pattern are not carried over; textures in format 12 are not handled.
 - The size limit of about 192 MiB.
 - Permanent id for London.

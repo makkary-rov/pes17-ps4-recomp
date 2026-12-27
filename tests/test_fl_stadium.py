@@ -194,6 +194,12 @@ class SceneVersions(unittest.TestCase):
         self.assertEqual(s.fox2_older(self.wrap(other, entity(b'StadiumModel', 3, keep + extra), other)),
                          self.wrap(other, entity(b'StadiumModel', 2, keep), other))
 
+    def test_model_left_out_of_scenes(self):
+        """The cover over a tunnel's stairs: this game's own have kind 14 for play and 15 for scenes."""
+        for group, kind in ((6, 14), (5, 2), (0, 2)):
+            old = self.wrap(entity(b'StadiumModel', 3, [(b'kind', 2), (b'demoGroup', group), (b'customBits', 0)]))
+            self.assertEqual(s.fox2_older(old), self.wrap(entity(b'StadiumModel', 2, [(b'kind', kind)])))
+
     def test_newer_model_array(self):
         fox = self.wrap(entity(b'StadiumModelArray', 1, [(b'kind', 2), (b'demoGroup', 0), (b'customBits', 0)]))
         want = bytearray(self.wrap(entity(b'StadiumModelArray', 0, [(b'kind', 2)])))
@@ -335,6 +341,32 @@ class LaterStadium(unittest.TestCase):
         with patch.object(s, 'LaterGame', Later), self.assertRaisesRegex(ValueError, 'enough'):
             s.build(self.pack, self.pack.parent / 'out', log=quiet, later=self.later)
         self.assertEqual(asked, ['st012'])
+
+    def test_own_textures_stay_byte_for_byte(self):
+        def texture(fmt, w):
+            head = bytearray(0x50)
+            struct.pack_into('<4H', head, 8, fmt, w, 16, 1)
+            head[0x10] = 1
+            return s.write_ftex(bytes(head), [bytes(w * 16)])
+        win = self.pack / 'Asset/model/bg/st012/#Win'
+        images = self.pack / 'Asset/model/bg/st012/sourceimages/#windx11'
+        win.mkdir(parents=True)
+        images.mkdir(parents=True)
+        (win / 'st012.xml').write_bytes(b'')
+        files = {'one.ftex': texture(11, 16), 'odd.ftex': texture(11, 24)}
+        for name, d in files.items():
+            (images / name).write_bytes(d)
+        (win / 'st012.fpkd').write_bytes(b'one odd')
+        done = {}
+        for as_is in (False, True):
+            out = self.pack.parent / f'out{as_is}'
+            with patch.multiple(s, drop_enlighten=quiet, name_main_scene=quiet, older_scenes=quiet, older_skeletons=quiet,
+                                fit_crowd=quiet, fit_models=quiet, fill_missing_models=quiet):
+                s.build(self.pack, out, log=quiet, as_is=as_is)
+            done[as_is] = {f.name: f.read_bytes() for f in out.rglob('*.ftex')}
+        self.assertEqual(done[True]['one.ftex'], files['one.ftex'])
+        self.assertEqual(done[True]['odd.ftex'], files['odd.ftex'])
+        self.assertEqual([s.ftex_info(done[False][n])[0] for n in files], [4, 4])
 
     def test_files_of_the_games_own_stadium(self):
         class Fake:
@@ -560,7 +592,7 @@ def looks(m):
 class Glow(unittest.TestCase):
     """Screens, lit windows and lamps of the later games: this game has no material that glows on top."""
     def lit(self, picture, level):
-        return ('fox3DFW_ConstantSRGB', {'Base_Tex_SRGB': picture}, {'SelfColor': (1, 1, 1, 1), 'SelfColorIntensity': (level, 0, 0, 0)})
+        return ('fox3DFW_Constant', {'Mask_Tex_LIN': picture}, {'SelfColor': (1, 1, 1, 1), 'SelfColorIntensity': (level, 0, 0, 0)})
 
     def test_boards_and_windows_light_up(self):
         m = glow_model([(s.GLOW_SCROLL, 'ring', 'ring', 700), (s.GLOW, 'wall', 'window', 300), ('fox3DDF_GGX', 'stone', 'stone', 9)])
@@ -800,6 +832,22 @@ class Crowd(unittest.TestCase):
         got = s.crowd_ends(self.layout(1, 1, [0.85, 0.85, 0.1, 0.2], split))
         self.check(got, 1, [0.85, 0.85, 0.1, 0.8], split)
 
+    def test_marked_shares_lose_their_mark(self):
+        # Football Life adds 2 or 4 to the share of some seats; as a share that ran past a list (guest 0x1e3c516).
+        got = s.crowd_ends(self.layout(4, 0, [2.9, 0.2, 4.957, 0.1], [2.05, 0.5, 5.0, 0.2]))
+        self.check(got, 4, [0.9, 0.2, 0.957, 0.1], [0.05, 0.5, 1.0, 0.2])
+
+    def test_marked_flag_seats(self):
+        # The waving flags have their own file in the same layout; the crash at guest 0x1e3c516 read this one.
+        marked = self.layout(4, 0, [0.9, 0.2, 4.957, 0.1], [0.5, 0.5, 2.9, 0.2])
+        other_kind = struct.pack('<4I', 0x30, 0x34, 0x38, 0x3c) + bytes(64)       # as in this game's st050
+        key = 'bg/standsflag/#Win/flagarea_st062.fpk'
+        other = {key: package([('/Assets/flagarea.bin', marked), ('/Assets/b/flagarea.bin', other_kind)])}
+        s.fit_crowd(other, 'st062', quiet)
+        got = [d for _, d in s.fpk_read(other[key])]
+        self.check(got[0], 4, [0.9, 0.2, 0.957, 0.1], [0.5, 0.5, 0.9, 0.2])
+        self.assertEqual(got[1], other_kind)
+
     def test_stock_like_layout_is_unchanged(self):
         d = self.layout(4, 1, [0.9, 0.2, 0.5, 0.1], [0.2, 0.8, 0.4, 0.5])
         self.assertEqual(s.crowd_ends(d), d)
@@ -843,6 +891,12 @@ class OddTextures(unittest.TestCase):
         for i in range(len(datas)):
             struct.pack_into('<3IBBH', head, 0x40 + 16 * i, len(head) + i, 0, 0, i, 0, 0)
         return s.write_ftex(bytes(head), datas)
+
+    def test_which_ones_the_game_takes_as_they_are(self):
+        """--own-textures, with patch P-006: odd sides are mended by Sidest; not the colour tables of format 12."""
+        self.assertTrue(all(s.plays_as_is(self.ftex(f, 8, 4, [bytes(32)])) for f in (0, 2, 3, 4, 9, 11)))
+        self.assertTrue(s.plays_as_is(self.ftex(11, 12, 4, [bytes(48)])))
+        self.assertFalse(s.plays_as_is(self.ftex(12, 8, 4, [bytes(32)])))
 
     def test_dxt3_keeps_its_colours(self):
         from PIL import Image

@@ -29,11 +29,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fl_stadium
 from fl_kits import Archive
 
-# Raise it when the converter's output changes: every pack is then converted again.
+# Raise it when the converter's output changes: every pack is then converted again. Not raised for the
+# packs' own lights and plain seat shares (2026-12-25): stadiums the player already has stay as they are.
 CONVERTER_VERSION = 4
 CONVERTED = '_converted'            # the loader skips folders with a leading _
 NEW = '.new'                        # the pack being written; renamed when it is complete
-MENU_ROOM = 14                      # free places in StadiumOrder.bin: 57, and a stadium takes 4
+MENU_ROOM = 12                      # the game keeps 40 stadiums, 28 of them its own
 SHARED_IDS = {9}                    # not in the game's list, but it has files for it
 
 
@@ -59,11 +60,22 @@ def is_later(root, tag):
     return False
 
 
+def is_original(folder):
+    """The later game's own archive (Asset/model/bg/stNNN.cpk): the game's loader translates it while it is
+    read (src/sidest_later.h), so there is nothing to convert."""
+    return any(re.fullmatch(r'st\d{3}\.cpk', f.name.lower()) for f in (folder / 'Asset/model/bg').glob('*.cpk'))
+
+
+def is_picture(name):
+    """A PNG or JPG in the top of a mod folder is its card in the launcher."""
+    return name.lower().endswith(('.png', '.jpg', '.jpeg'))
+
+
 def fingerprint(root):
     """Changes when a file of the pack is added, removed or replaced."""
     h = hashlib.sha256()
     for f in sorted(root.rglob('*')):
-        if f.is_file():
+        if f.is_file() and not (f.parent == root and is_picture(f.name)):
             s = f.stat()
             h.update(f'{f.relative_to(root).as_posix()}|{s.st_size}|{int(s.st_mtime)}\n'.encode('utf-8', 'surrogatepass'))
     return h.hexdigest()[:32]
@@ -83,8 +95,12 @@ def game_ids(game):
 
 
 def pick_id(own, taken):
-    """The pack's own id when it is free, else the lowest free one."""
-    return own if own not in taken else next(i for i in range(1, 256) if i not in taken)
+    """The pack's own id when it is free, else the lowest free one. The game's menu shows ids up to 63
+    only, and st061 got the default opening and tunnel: its cut scene lists end at 50."""
+    own = own if own <= 50 and own not in taken else next((i for i in range(1, 64) if i not in taken), None)
+    if own is None:
+        raise ValueError('no stadium id left: the game has 63')
+    return own
 
 
 def drives():
@@ -140,7 +156,8 @@ def scan(sidest):
         try:
             packs.append((folder.name, root, root and fl_stadium.stadium_tag(root)))
         except ValueError:
-            packs.append((folder.name, None, None))
+            if not is_original(folder):
+                packs.append((folder.name, None, None))
     return packs, names
 
 
@@ -170,7 +187,7 @@ def run(sidest, game, later=None, emit=print, build=fl_stadium.build, find=find_
     for name, root, tag in packs:
         base = root is None and later and fl_stadium.base_tag(sidest / 'stadiums' / name, later)
         if base:
-            todo.append((name, sidest / 'stadiums' / name, base))
+            continue        # the loader takes the stadium from the later game (later_extra in src/runtime_sidest.c)
         elif root is None:
             emit(f'note {name}: no stadium model in Asset/model/bg/stNNN/#Win')
         elif is_later(root, tag):
@@ -216,7 +233,7 @@ def run(sidest, game, later=None, emit=print, build=fl_stadium.build, find=find_
             if not number or number in {n for k, n in state.ids.items() if k != name.lower()}:
                 number = pick_id(int(tag[2:]), stock | {n for k, n in state.ids.items() if k != name.lower()})
             try:
-                build(root, out / NEW, log=write, game=game, stadium_id=number, later=later)
+                build(root, out / NEW, log=write, game=game, stadium_id=number, later=later, lights=True)
                 shutil.rmtree(out / name, ignore_errors=True)
                 os.replace(out / NEW, out / name)
             except Exception as e:      # any pack may hold anything; the game starts without it
@@ -244,7 +261,8 @@ def main(argv=None):
     p.add_argument('--later-game', type=Path, help='folder of Football Life or PES 2021 (default: looked for)')
     a = p.parse_args(argv)
     sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
-    run(a.sidest, a.game, a.later_game)
+    if (a.sidest / 'stadiums').is_dir():
+        run(a.sidest, a.game, a.later_game)
     return 0
 
 

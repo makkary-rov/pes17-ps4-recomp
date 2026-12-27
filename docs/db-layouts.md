@@ -20,7 +20,8 @@ field exists but its meaning is unknown.
 | 4 | u32 | 0 for national teams, a small set of 33 values for clubs | [?] |
 | 8 | u32 | **team id**, unique, 1 to 5,082. National teams use the low ids (1 to 12 are the first national sides), clubs are higher. Every team id used by `CompetitionEntry.bin` exists here. | [V] |
 | 12 | u32 | flag with two values | [?] |
-| 16 | 8 bytes | numeric block (country, colour and kit data suspected) | [?] |
+| 16 | u16 | **home stadium id** (Stadium.bin): Barcelona 2 Camp Nou, River 27, Boca 28, Flamengo 24; Sidest sets it from `_maps/stadiums.txt` | [V] data, [U] in a match |
+| 18 | 6 bytes | numeric block (country, colour and kit data suspected) | [?] |
 | 24 | 70 B text | name, Japanese script | [V] |
 | 234 | 70 B text | name, English; non-empty in all 501 records | [V] |
 | 654 | text | short name, English | [I] |

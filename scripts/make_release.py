@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = ("pes17launcher.exe", "pes17settings.exe", "pes17recomp.exe")
 SCRIPTS = ("prepare.py", "content_profile.py", "link_modules.py", "link_libc.py", "title_config.py",
-           "sidest_stadiums.py", "fl_stadium.py", "fl_scene.py", "fl_thin.py", "fl_kits.py",
+           "sidest_stadiums.py", "fl_stadium.py", "fl_light.py", "fl_scene.py", "fl_thin.py", "fl_kits.py",
            "fl_collar.py")      # converting stadium packs
 DOCS = ("LICENSE", "NOTICE", "README.md", "LEGAL.md", "CREDITS.md", "pes17recomp.ini.example")
 DLL_RE = re.compile(r"DLL Name:\s*(\S+)", re.I)

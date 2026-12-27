@@ -7,6 +7,8 @@
 #include <time.h>
 
 #include "runtime_patch.h"
+#include "title/cusa04957_scene_blocks.h"
+#include "title/cusa04957_stadium_block.h"
 #include "runtime_trace.h"
 
 static void hex(const uint8_t d[32], char out[65]) {
@@ -164,9 +166,56 @@ static void test_disabled_cost(void) {
     (void)sink;
 }
 
+/* P-007: the blocks of scenes follow what the largest needs; the other three numbers stay. */
+static void test_scene_blocks(void) {
+    assert(pes_scene_block_size(0) == 0x600000 && pes_scene_block_size(0x600000) == 0x600000 && pes_scene_block_size(0x600001) == 0x700000);
+    assert(pes_scene_block_size(pes_scene_need(2722544, 6799)) == 0xA00000 && pes_scene_block_size(INT64_C(5000000000)) == 0x1800000);
+    const size_t at = 0x2990580, size = at + 64;
+    uint8_t *image = calloc(1, size), *before = malloc(size);
+    assert(image && before);
+    const uint32_t own[4] = {5, 0x1C00000, 17, 0x600000}, larger[4] = {5, 0x1C00000, 17, 0xA00000};
+    memcpy(image + at, own, 16);
+    memcpy(before, image, size);
+    assert(pes_scene_blocks_apply(image, size, 1000) == 0x600000 && !memcmp(image, before, size));
+    assert(pes_scene_blocks_apply(image, size, 9684720) == 0xA00000 && !memcmp(image + at, larger, 16));
+    image[at] = 6; /* another build of the game */
+    memcpy(before, image, size);
+    assert(pes_scene_blocks_apply(image, size, 9684720) == 0x600000 && !memcmp(image, before, size));
+    free(image); free(before);
+}
+
+/* P-005: the stadium block follows the largest stadium, in all three places or in none. */
+static void test_stadium_block(void) {
+    const uint32_t mib = 1048576;
+    assert(pes_stadium_block_size(0) == 190 * mib && pes_stadium_block_size(190 * (int64_t)mib) == 190 * mib);
+    assert(pes_stadium_block_size(190 * (int64_t)mib + 1) == 191 * mib && pes_stadium_block_size(397934592) == 380 * mib);
+    assert(pes_stadium_block_size(INT64_C(5000000000)) == 512 * mib);
+    const size_t size = 0x1573fa0 + 64;
+    uint8_t *image = calloc(1, size), *before = malloc(size);
+    assert(image && before);
+    const uint8_t allocate[5] = {0xBE, 0, 0, 0xE0, 0x0B}, read[5] = {0xB9, 0, 0, 0xE0, 0x0B};
+    memcpy(image + 0x157393e, allocate, 5);
+    memcpy(image + 0x1573fa0, allocate, 5);
+    memcpy(image + 0x1573acd, read, 5);
+    memcpy(before, image, size);
+    assert(pes_stadium_block_apply(image, size, 1000) == 190 * mib && !memcmp(image, before, size));
+    assert(pes_stadium_block_apply(image, size, 397934592) == 380 * mib);
+    const uint8_t larger[4] = {0, 0, 0xC0, 0x17};
+    assert(image[0x157393e] == 0xBE && !memcmp(image + 0x157393f, larger, 4));
+    assert(image[0x1573fa0] == 0xBE && !memcmp(image + 0x1573fa1, larger, 4));
+    assert(image[0x1573acd] == 0xB9 && !memcmp(image + 0x1573ace, larger, 4));
+    memcpy(image, before, size);
+    image[0x1573acd] = 0; /* another build of the game: the two that fit are put back */
+    memcpy(before, image, size);
+    assert(pes_stadium_block_apply(image, size, 397934592) == 190 * mib && !memcmp(image, before, size));
+    free(image); free(before);
+}
+
 int main(void) {
     test_sha256();
     test_patch();
+    test_stadium_block();
+    test_scene_blocks();
     test_observer();
 #ifndef PES_NO_TRACE
     test_trace();

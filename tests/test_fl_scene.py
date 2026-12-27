@@ -57,6 +57,15 @@ class Tracks(unittest.TestCase):
         new = z.track_older(4, person(struct.pack('<2H', 23, 1)))
         self.assertEqual(new, person(struct.pack('<2I', 23, 1)))
 
+    def test_camera_flies_the_path_of_the_shot_it_names(self):
+        def shot(number, other, path):
+            return struct.pack('<2IHH', number, 7, other, 3) + path.ljust(132, b'\0') + bytes([number] * 140)
+        flown, none = shot(10, 0xffff, b'cpk_dat/a.canm'), shot(110, 0xffff, b'')
+        tracks = [(0, b'x' * 48), (6, flown), (6, shot(110, 10, b'')), (6, shot(120, 99, b'')), (6, none)]
+        new = z.camera_paths(tracks)
+        self.assertEqual(new[2], (6, shot(110, 10, b'')[:12] + flown[12:164] + bytes([110] * 120)))
+        self.assertEqual([new[i] for i in (0, 1, 3, 4)], [tracks[i] for i in (0, 1, 3, 4)])
+
     def test_people_have_no_group_here(self):
         for later, here in ((b'\1\1\x0a\0', b'\1\1\0\0'), (b'\1\0\x0a\0', b'\1\1\0\0'), (b'\1\4\x0a\0', b'\1\4\0\0'), (b'\1\0\1\0', b'\1\0\1\0')):
             self.assertEqual(z.track_older(4, bytes(288) + later + bytes(72))[292:296], here)
@@ -66,6 +75,11 @@ class Tracks(unittest.TestCase):
         self.assertEqual(z.track_older(0, struct.pack('<16f', 1, 0, 2, 3, 99, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0)), here)
         self.assertEqual(z.track_older(0, struct.pack('<15f', 1, 2, 3, 99, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0)), here)
         self.assertEqual(z.track_older(0, struct.pack('<14f', 1, 2, 3, 99, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0)), here)
+
+    def test_the_light_of_a_scene_keeps_its_name(self):
+        """Two bytes of a number come first there, four here."""
+        q = struct.pack('<H', 10) + b'cpk_dat/m/light.xml'.ljust(128, b'\0') + bytes(26)
+        self.assertEqual(z.track_older(1, q)[:24], struct.pack('<I', 10) + b'cpk_dat/m/light.xml\0')
 
     def test_models_are_named_by_xml(self):
         q = bytes(32) + b'cpk_dat/m/m.fpk'.ljust(128, b'\0') + bytes(284)
@@ -79,6 +93,10 @@ class Tracks(unittest.TestCase):
     def test_lens_values_are_grouped(self):
         q = bytes(252) + struct.pack('<8f', 1, 10, 2, 20, 3, 30, 4, 5)
         self.assertEqual(struct.unpack('<10f', z.track_older(6, q)[244:]), (1, 2, 3, 4, 5, 0, 0, 10, 20, 30))
+
+    def test_a_cameras_second_switch_moves(self):
+        q = bytes(168) + b'\3' + bytes(115)
+        self.assertEqual(z.track_older(6, q)[160:172], bytes(6) + b'\3' + bytes(5))
 
     def test_unknown_track(self):
         for kind, size in ((4, 360), (9, 4)):

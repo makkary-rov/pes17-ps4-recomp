@@ -49,6 +49,13 @@ Rules:
 6. **Edit data** (`edit-data\`) is applied over the player's edit save instead of the game
    archives. See that folder's README.
 
+## Stadiums of later games, as they are
+
+A stadium made for Football Life or PES 2021 also works as its original archive, without conversion: put it unchanged at
+`Sidest\stadiums\<name>\Asset\model\bg\stNNN.cpk`. It is added beside the game's own stadiums and is translated
+while the match loads. With Football Life or PES 2021 installed it also gets its own opening, walk-out, tunnel, goal
+cameras and stand shapes from there; without it the default ones are used.
+
 ## Categories
 
 | Folder | For |

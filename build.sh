@@ -101,16 +101,20 @@ if [[ ${1:-} == --test ]]; then
     out/pad-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" ${windows:+-Wl,--disable-dynamicbase,--disable-high-entropy-va} "${zlib[@]}" -o out/runtime-test
     out/runtime-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c src/runtime_sidest.c ${windows:+-lws2_32} "${zlib[@]}" -o out/file-mods-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c src/runtime_sidest.c ${windows:+-lws2_32} "${zlib[@]}" -lm -o out/file-mods-test
     out/file-mods-test
-    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror -Isrc tests/test_sidest.c ${windows:+-lws2_32} "${zlib[@]}" -o out/sidest-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror -Isrc tests/test_sidest.c ${windows:+-lws2_32} "${zlib[@]}" -lm -o out/sidest-test
     out/sidest-test
-    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_files.c ${windows:+-lws2_32} "${zlib[@]}" -o out/sidest-files-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_files.c ${windows:+-lws2_32} "${zlib[@]}" -lm -o out/sidest-files-test
     out/sidest-files-test
-    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_stadium.c ${windows:+-lws2_32} "${zlib[@]}" -o out/sidest-stadium-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_stadium.c ${windows:+-lws2_32} "${zlib[@]}" -lm -o out/sidest-stadium-test
     out/sidest-stadium-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_sidest_later.c ${windows:+-lws2_32} "${zlib[@]}" -lm -o out/sidest-later-test
+    out/sidest-later-test
     "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror -fsanitize=address "${threads[@]}" -Isrc tests/test_music.c src/runtime_patch.c src/runtime_trace.c ${windows:+-lmfuuid -lole32} -lm -o out/music-test
     out/music-test
+    "$CC" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" -Isrc tests/test_textures.c src/runtime_patch.c src/runtime_trace.c "${zlib[@]}" -o out/textures-test
+    out/textures-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_callwatch.c src/runtime_callwatch.c -o out/callwatch-test
     out/callwatch-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_sema.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" "${zlib[@]}" -o out/sema-test
@@ -151,7 +155,7 @@ if [[ ${1:-} == --test ]]; then
         "$CC" -municode -O2 -Wall -Wextra -Werror -mwindows launcher/settings_window.c launcher/settings_display.c launcher/settings_keyboard.c launcher/settings_controller.c launcher/settings_audio.c launcher/settings_tone.c launcher/settings_online.c launcher/settings_display_ini.c launcher/settings_pad.c launcher/settings_keys.c launcher/settings_ini.c launcher/settings_model.c out/pes17settings.res.o -o out/pes17settings.exe $(pkg-config --cflags --libs sdl3) -lcomctl32 -luser32 -lgdi32 -lkernel32 -lwinmm -lshell32 -lm
         # The launcher (launcher/): Install, Play, Settings and Exit tiles.
         windres --input launcher/pes17launcher.rc --output out/pes17launcher.res.o -O coff
-        "$CC" -municode -O2 -Wall -Wextra -Werror -mwindows launcher/launcher_window.c launcher/launcher_game.c launcher/settings_ini.c launcher/settings_keys.c launcher/settings_pad.c out/pes17launcher.res.o -o out/pes17launcher.exe -lmsimg32 -lshell32 -lole32 -luser32 -lgdi32 -lkernel32
+        "$CC" -municode -O2 -Wall -Wextra -Werror -mwindows launcher/launcher_window.c launcher/launcher_game.c launcher/settings_ini.c launcher/settings_keys.c launcher/settings_pad.c out/pes17launcher.res.o -o out/pes17launcher.exe -lmsimg32 -lcomctl32 -lwindowscodecs -luuid -lshell32 -lole32 -lcomdlg32 -luser32 -lgdi32 -lkernel32
     fi
     "${CXX:-clang++}" -std=c++20 -O2 -UNDEBUG -Wall -Wextra -Werror -I. -Igpu -Igpu/shim tests/test_settings.cpp gpu/shim/pes_settings.cpp -o out/settings-test
     (cd out && ./settings-test)
