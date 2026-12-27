@@ -588,7 +588,8 @@ The tunnel then looked right in a match [V: user, 2026-12-13].
   reaches 54.7 m behind the goals and 36.2 m to one touchline, Stamford Bridge's 57.2 and 37.9 [V]. `pitch_donor` now
   picks the stock pitch that fits best (table `PITCHES`); here st015, the same size. Its grass pattern is st015's.
 - *Staff, cameras, benches.* Later games' models take 149 textures from `bg/common/staff/...`, which lie in Football Life's
-  `dt30_g4.cpk`. This game keeps that folder in `common.cpk`, without these files, and Sidest cannot add to it.
+  `dt30_g4.cpk`. This game keeps that folder in `common.cpk`, without these files, and Sidest cannot add to it. (Since 2026-12-27 a stadium's
+  own archive can carry shared files, see `stadiums-native.md`.)
   `own_textures` copies them (30 MB) to the stadium's own folder and points the models there. Stadium now 104.8 MB.
 - Four textures of one prop (`demo/prop/mob_prop_kumade`, a rake) are in neither place.
 

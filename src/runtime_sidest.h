@@ -40,6 +40,15 @@ int64_t sidest_view_size(const SidestView *view);
 /* Positional read in the view; returns bytes read or -errno. A read past the end returns 0. */
 int64_t sidest_view_pread(const SidestView *view, int host_fd, void *buffer, uint64_t size, int64_t offset);
 void sidest_view_free(SidestView *view);
+/* The match being set up. competition: the id Competition.bin gives it, or that of one of its stages, -1 when not known. */
+typedef struct { int competition, final, night, rain, winter; } SidestMatch;
+/* Fills in the match and returns 1, or 0 when there is none; NULL (the default) means never known. It decides which files of a
+ * stadium's "AddOn" folder are used, each time the game starts to read that stadium's archive. */
+extern int (*sidest_match)(SidestMatch *match);
+/* 1 when the game's stadium `id` was read for a match with other add-ons than the one being set up needs. */
+int sidest_stadium_changed(int id);
+/* 1 if a stadium of the last scan has an "AddOn" folder in use. */
+int sidest_stadium_addons(void);
 /* Builds the game's music cue sheet with songs added (pes_music_cue_sheet in runtime_music.h); NULL (the default)
  * leaves it as it is. Called when an archive that holds the sheet is opened. */
 extern int (*sidest_cue_sheet)(const uint8_t *acb,size_t acb_len,FILE *awb,int64_t awb_off,int64_t awb_len,

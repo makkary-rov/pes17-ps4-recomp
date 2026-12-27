@@ -15,6 +15,7 @@
 #include "title/cusa04957_music.h"
 #include "title/cusa04957_scene_blocks.h"
 #include "title/cusa04957_stadium_block.h"
+#include "title/cusa04957_stadium_match.h"
 #include "title/cusa04957_textures.h"
 #include "gpu/pesgpu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
@@ -1514,6 +1515,14 @@ int main(int argc, char **argv) {
         if (pes_music_apply(image, size, jumps)) printf("Sidest: the game's song list takes up to %d songs\n", PES_MUSIC_SLOTS);
         else printf("Sidest: WARNING: this build of the game cannot take more songs; the MP3s are not listed\n");
         protect(jumps, 4096, 5);
+    }
+    if (sidest_stadium_addons()) {
+        uint8_t *jump = allocate(4096);
+        if (pes_stadium_match_apply(image, size, jump)) {
+            sidest_match = pes_match_setup;
+            printf("Sidest: stadium add-ons are chosen by the match\n");
+        } else printf("Sidest: WARNING: this build of the game does not tell the match; stadiums use their add-ons for a day in summer\n");
+        protect(jump, 4096, 5);
     }
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);

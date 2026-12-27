@@ -54,6 +54,18 @@ class Run(unittest.TestCase):
         self.run_it()
         self.assertTrue(self.lights)
 
+    def test_nothing_is_converted_unless_asked(self):
+        self.pack('Ground', 60)
+        (self.sidest / 'stadiums/Empty').mkdir()
+        with mock.patch.object(s, 'run', wraps=s.run) as run, mock.patch('builtins.print') as told, \
+                mock.patch.object(sys, 'stdout'):
+            s.main([str(self.sidest), '--game', 'game'])
+        self.assertFalse(run.call_args.kwargs['convert'])
+        self.assertFalse((self.sidest / '_converted/Ground').exists())
+        lines = []
+        s.run(self.sidest, 'game', emit=lines.append, build=self.build, convert=False)
+        self.assertEqual((lines, self.built), (['note Empty: no stadium in Asset/model/bg'], []))
+
     def test_an_original_archive_is_left_to_the_loader(self):
         d = self.sidest / 'stadiums/Camp/Asset/model/bg'
         d.mkdir(parents=True)

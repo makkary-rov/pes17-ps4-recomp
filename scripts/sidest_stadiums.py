@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Convert new stadium packs in the Sidest folder, before the game starts.
+"""Check the stadium packs in the Sidest folder, before the game starts.
 
-The launcher runs this on Play. Every pack in Sidest/stadiums that was made for a later game (PES 2019
-to 2021, Football Life) is converted with fl_stadium.py into Sidest/_converted/<Name>, which the loader
-(src/runtime_sidest.c) uses in its place. The pack itself is never changed. A pack is converted once, and
-again only when its files, the converter or the later game it can borrow from change.
+The launcher runs this. Stadiums need nothing: the loader (src/runtime_sidest.c) uses packs made for a later
+game (PES 2019 to 2021, Football Life) as they are. With --convert-stadiums each is also converted with
+fl_stadium.py into Sidest/_converted/<Name>, to look at or compare: the loader does not use that copy. The
+pack itself is never changed. A pack is converted once, and again only when its files, the converter or the
+later game it can borrow from change.
 
     python sidest_stadiums.py <Sidest folder> --game <folder with eboot.bin> [--later-game <folder>]
 
@@ -170,7 +171,13 @@ def why(error):
     return str(error).replace('\n', ' ') or type(error).__name__
 
 
-def run(sidest, game, later=None, emit=print, build=fl_stadium.build, find=find_later_game):
+def room_note(count, emit):
+    if count > MENU_ROOM:
+        emit(f'note {count} stadiums are switched on, but the menu has room for {MENU_ROOM}: '
+             'the others are not listed. Put _ before a folder name to switch one off')
+
+
+def run(sidest, game, later=None, emit=print, build=fl_stadium.build, find=find_later_game, convert=True):
     """Convert what is new. Returns the number of packs that could not be converted."""
     sidest, out = Path(sidest), Path(sidest) / CONVERTED
     packs, names = scan(sidest)
@@ -182,12 +189,17 @@ def run(sidest, game, later=None, emit=print, build=fl_stadium.build, find=find_
     shutil.rmtree(out / NEW, ignore_errors=True)
     todo, ready = [], []
     bare = [name for name, root, _ in packs if root is None]
+    if not convert:
+        for name in bare:
+            emit(f'note {name}: no stadium in Asset/model/bg')
+        room_note(len(packs) - len(bare), emit)
+        return 0
     if bare:        # folders that only add to a stadium the later game has itself
         later = Path(later) if later else find()
     for name, root, tag in packs:
         base = root is None and later and fl_stadium.base_tag(sidest / 'stadiums' / name, later)
         if base:
-            continue        # the loader takes the stadium from the later game (later_extra in src/runtime_sidest.c)
+            continue
         elif root is None:
             emit(f'note {name}: no stadium model in Asset/model/bg/stNNN/#Win')
         elif is_later(root, tag):
@@ -199,9 +211,7 @@ def run(sidest, game, later=None, emit=print, build=fl_stadium.build, find=find_
         state.ids[name.lower()] = number
     if state.ids != before:
         state.save()
-    if len(todo) + len(ready) > MENU_ROOM:
-        emit(f'note {len(todo) + len(ready)} stadiums are switched on, but the menu has room for {MENU_ROOM}: '
-             'the others are not listed. Put _ before a folder name to switch one off')
+    room_note(len(todo) + len(ready), emit)
     if not todo:
         return 0
     later = Path(later) if later else find()
@@ -259,10 +269,11 @@ def main(argv=None):
     p.add_argument('sidest', type=Path)
     p.add_argument('--game', type=Path, required=True, help="this game's folder")
     p.add_argument('--later-game', type=Path, help='folder of Football Life or PES 2021 (default: looked for)')
+    p.add_argument('--convert-stadiums', action='store_true', help='also write converted copies of stadium packs')
     a = p.parse_args(argv)
     sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
     if (a.sidest / 'stadiums').is_dir():
-        run(a.sidest, a.game, a.later_game)
+        run(a.sidest, a.game, a.later_game, convert=a.convert_stadiums)
     return 0
 
 

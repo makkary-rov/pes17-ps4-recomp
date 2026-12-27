@@ -147,7 +147,7 @@ static void test_walk_out_tables(const char *side,const char *game) {
  * copies of the default rows it has a scene for, and st002's aerial opening when it has surroundings. Names of its
  * own take the place of the row's; the game's rows all stay. */
 static void check_later(const char *moment,const char *from,const char *const *have,int n,const EntRow *stock,int rows,const EntRow *want,int wants) {
-    static unsigned char t[8192], w[8192]; Pack p={.id=120,.later=(char *)"x"}; Pack *list[1]={&p}; Override o[8]; char key[8][160];
+    static unsigned char t[8192], w[8192]; Pack p={.id=120,.home=(char *)"x"}; Pack *list[1]={&p}; Override o[8]; char key[8][160];
     snprintf(p.tag,sizeof(p.tag),"st120"); snprintf(p.from,sizeof(p.from),"%s",from); memset(o,0,sizeof(o));
     for (int i=0;i<n;++i) { snprintf(key[i],sizeof(key[i]),"@dt12_ps4.cpk/common/demo/fixdemo/%s/cut_data/%s",moment,have[i]); o[i].key=key[i]; }
     Override *os=overrides; Pack **ps=packs; const size_t on=override_total, pn=pack_total;
@@ -201,26 +201,23 @@ static void put_scene(const char *side,const char *pack,int version) {
     snprintf(path,sizeof path,"%s/%s/Asset/model/bg/st060/#Win/st060.fpkd",side,pack);
     make_dirs(path); write_file(path,d,sizeof d);
 }
-/* Packs for a later game: the converted copy is used, the pack itself never. */
-static void test_converted(void) {
+/* Packs for a later game are used themselves; a converted copy of an earlier version is not. */
+static void test_later_pack(void) {
     char root[512],path[1100]; assert(make_root(root,sizeof root)==0);
-    put_scene(root,"stadiums/Ground",3);
+    put_scene(root,"stadiums/Ground",3); put_scene(root,"_converted/Ground",2);
     sidest_configure(root);
-    assert(pack_total==0);
-    put_scene(root,"_converted/Ground",2);
-    put_mod(root,"_converted/Ground/Asset/model/bg/st060/#Win/st060.fpk","CONVERTED");
-    sidest_configure(root);
-    assert(pack_total==1 && packs[0]->id==60 && !strcmp(packs[0]->name,"Ground") && packs[0]->count==2);
-    assert(strstr(packs[0]->files[0].host,"/_converted/Ground/"));
-    /* a pack already for this game is used as it is, whatever was converted before */
+    assert(pack_total==1 && packs[0]->id==37 && packs[0]->home && !strcmp(packs[0]->from,"st060") && strstr(packs[0]->home,"/stadiums/Ground"));
+    /* a pack already for this game keeps its id */
     put_scene(root,"stadiums/Ground",2);
     sidest_configure(root);
-    assert(pack_total==1 && strstr(packs[0]->files[0].host,"/stadiums/Ground/"));
-    /* a folder inside a folder: only the converted copy has the layout */
-    put_scene(root,"stadiums/Deep/Deep v2",3); put_scene(root,"_converted/Deep",2);
+    assert(pack_total==1 && packs[0]->id==60 && !packs[0]->home && strstr(packs[0]->files[0].host,"/stadiums/Ground/"));
+    /* a folder inside the folder; with two of them it is not clear which is meant */
+    put_scene(root,"stadiums/Deep/Deep v2",3); put_mod(root,"stadiums/Deep/readme.txt","x");
     snprintf(path,sizeof path,"%s/stadiums/Ground",root); rm_tree(path);
     sidest_configure(root);
-    assert(pack_total==1 && !strcmp(packs[0]->name,"Deep"));
+    assert(pack_total==1 && !strcmp(packs[0]->name,"Deep") && strstr(packs[0]->home,"/Deep v2"));
+    put_scene(root,"stadiums/Deep/Deep v3",3);
+    sidest_configure(root); assert(pack_total==0);
     sidest_configure(""); rm_tree(root);
 }
 /* Sidest/_maps/stadiums.txt (written by the launcher): the team's row of Team.bin gets the pack's stadium id as its
@@ -324,7 +321,7 @@ static void test_odd_textures(void) {
 int main(void) {
     test_odd_textures();
     (void)fx_build_archive;
-    test_converted();
+    test_later_pack();
     char root[512];
     assert(make_root(root,sizeof root)==0);
     char side[600],game[600],cpk[700];

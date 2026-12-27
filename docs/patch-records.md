@@ -2,7 +2,7 @@
 # Patch records
 
 Each game-specific patch has one record. Records use new names only ("upstream title" for the game).
-This file holds the template and the records. P-005, P-006 and P-007 (stadiums) are active.
+This file holds the template and the records. P-005 to P-008 (stadiums) are active.
 
 | Field | Content |
 |---|---|
@@ -85,6 +85,20 @@ This file holds the template and the records. P-005, P-006 and P-007 (stadiums) 
 | Root cause or workaround | Root cause (a fixed limit of the game). |
 | Test | `test_scene_blocks` in `tests/test_title_infra.c`, `test_scene_room` in `tests/test_sidest_later.c`; both fail with the size left as it was or the things not counted. In the game: 9,684,720 bytes needed, blocks of 10 MiB, and matches at the Allianz Arena run by night and by day. |
 | Status | active 2026-12-27 (day match confirmed by the user) |
+
+## P-008: a stadium is read again when its add-ons change
+
+| Field | Content |
+|---|---|
+| ID | P-008 |
+| Guest address / range | 0x1573a10, 13 bytes (pushes and a move) |
+| Function | FUN_02573a10 loads a stadium's archive (`stNNN.cpk`) for a match, unless it is the one already loaded (id at +8 of its object) |
+| Original-bytes hash | c91feb24620ab63f9abfdf8ae09c4e6e5d54a5d8621cfc88ea747cdc6ad5d618 |
+| Change | A native function runs first. When the same stadium is asked for and Sidest would now choose other files of its `AddOn` folder (`sidest_stadium_changed`), it closes the loaded archive with the game's own functions, in the order the game uses for a change of stadium (path 0x1573b40, close 0x1572030, text freed 0x2b79e0), and sets the id to 0x7fffffff (none). Then the game's function goes on. In every other case nothing differs. Applied only when an installed stadium has add-ons. |
+| Why (evidence) | Existing Ghidra project (read-only; out/ghidra/reload.txt): the comparison at 0x1573a3e skips the load. A pack's add-ons depend on competition, season, time and weather, so the second of two matches in one stadium would show the first one's. The match is read (no guest byte changes) from the setup block at +0x52740 of the object at +0x58 of the game state (global 0x4a9ac80): competition +2, stage +8, stadium, time, weather, season +0x64 to +0x70 (FUN_025a5900). |
+| Root cause or workaround | Extension for mods: the game's own stadiums do not depend on the match. |
+| Test | `test_stadium_match` in `tests/test_title_infra.c` runs the patched function: first load, same again, same with other add-ons (closed, then loaded), another stadium, another build refused, and the match read from a fake setup; without the patch the changed stadium is not loaded again. `test_addon_choice` in `tests/test_sidest_later.c`: the choice and when it counts as changed. |
+| Status | proposed 2026-12-27, not seen in a match yet |
 
 ## Patch engine and observer (src/runtime_patch.h)
 

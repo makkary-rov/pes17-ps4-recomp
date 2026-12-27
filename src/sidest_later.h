@@ -171,7 +171,7 @@ static uint64_t strcode_n(const uint8_t *s,size_t n) {
 static uint64_t code(const char *s) { return strcode_n((const uint8_t *)s,strlen(s)); }
 
 /* ---- archives ---- */
-typedef struct { char *key, *path; int64_t off, size; } CpkFile; /* off: in the host file */
+typedef struct { char *key, *path; int64_t off, size; const char *host; } CpkFile; /* off: in the host file; host: NULL for the archive's */
 typedef struct { char *host; CpkFile *f; size_t n; } Cpk;
 static int cmp_cpk(const void *a,const void *b) { return strcmp(((const CpkFile *)a)->key,((const CpkFile *)b)->key); }
 static int host_read(const char *host,void *out,size_t n,int64_t off) {
@@ -214,7 +214,7 @@ static int cpk_open(Cpk *c,const char *host,int64_t base) {
 }
 static const CpkFile *cpk_get(const Cpk *c,const char *path) {
     char low[1024]; snprintf(low,sizeof(low),"%s",path); lowercase(low);
-    const CpkFile want={low,NULL,0,0};
+    const CpkFile want={low,NULL,0,0,NULL};
     return c->n ? bsearch(&want,c->f,c->n,sizeof(want),cmp_cpk) : NULL;
 }
 /* A file on its way to the game: in memory (d.p set) or still where it is. */
@@ -237,6 +237,124 @@ static LaterFile *list_ref(LaterList *l,const char *path,const char *host,int64_
 static LaterFile *list_find(LaterList *l,const char *path) {
     for (size_t i=0;i<l->n;++i) if (!ci_cmp(l->f[i].path,path)) return &l->f[i];
     return NULL;
+}
+static LaterFile cpk_file(const Cpk *c,const CpkFile *f) { return (LaterFile){f->path,{NULL,0},f->host ? f->host : c->host,f->off,f->size}; }
+/* What decides which files of a pack's "AddOn" folder are used. scenes: for the scenes, which this game lists once at its
+ * start: day, night and rain then come from the scene's name, and nothing depends on the season or the competition. */
+typedef struct { int competition, final, night, rain, winter, scenes; } LaterMatch;
+/* The files of a mod folder, as if they were an archive; `skip` is a folder at its top to leave out. */
+static void folder_files(LaterList *l,const char *dir,size_t root,const char *skip) {
+    DIR *d=opendir(dir);
+    if (!d) return;
+    for (struct dirent *e;(e=readdir(d));) {
+        if (e->d_name[0]=='.' || (skip && strlen(dir)==root && !ci_cmp(e->d_name,skip))) continue;
+        const char *child=lt_text("%s/%s",dir,e->d_name); int64_t size;
+        if (is_dir(child)) folder_files(l,child,root,skip);
+        else if (is_file(child,&size) && !ends(child,".cpk")) list_ref(l,child+root+1,child,0,size);
+    }
+    closedir(d);
+}
+/* Goes past the folder `name` at the start of a path. */
+static int addon_past(const char **path,const char *name) {
+    const size_t n=strlen(name); char low[64];
+    if (n>=sizeof(low) || strlen(*path)<=n || (*path)[n]!='/') return 0;
+    memcpy(low,*path,n); low[n]=0;
+    if (ci_cmp(low,name)) return 0;
+    *path+=n+1; return 1;
+}
+#define ADDON_OTHER 100 /* a scene of another season, time or weather: only when the pack has no other */
+/* The step at which Football Life looks at a file of an add-on (its StadiumServer goes through them in this order and takes
+ * the first it finds), or -1 when it is not for this match. `path` then is the file's own path. A competition is known here
+ * by its number alone, there also by its stages; every pack has a folder for the number itself. */
+static int addon_step(const char **path,const char *from,const LaterMatch *m) {
+    static const char *const time[]={"Summer_Day","Winter_Day","Summer_Night","Winter_Night"}, *const sky[]={"Fine","Rainy","Snowy"};
+    if (addon_past(path,"Global")) return 5;
+    if (addon_past(path,from+2)) {
+        char *file=lt_text("%s",base_name(*path)); int night=m->night, rain=m->rain, named=0, winter=m->winter, when=-1, wet=-1, other=0;
+        if (m->scenes) {
+            static const char *const mark[]={"_df","_dr","_nf","_nr"}; winter=0; lowercase(file);
+            for (int i=0;i<4;++i) { const char *at=strstr(file,mark[i]); if (at && (at[3]=='.' || at[3]=='_')) { named=1; night=i/2; rain=i%2; } }
+        }
+        const int any=addon_past(path,"Any_Weather");
+        for (int i=0;!any && i<4 && when<0;++i) if (addon_past(path,time[i])) when=i;
+        if (!any && when<0) return -1;
+        for (int i=0;i<3 && wet<0;++i) if (addon_past(path,sky[i])) wet=i;
+        if (when>=0 && (when/2!=night || (when%2!=winter && !m->scenes))) other=2;
+        if (wet>=0 && wet!=rain) ++other;
+        if (other && (!m->scenes || named || wet==2)) return -1;
+        return (any ? 3 : 1)+(wet<0)+(when>0 && when%2!=winter ? 10 : 0)+other*ADDON_OTHER;
+    }
+    if (m->scenes || m->competition<0 || !addon_past(path,"Comp") || !addon_past(path,lt_text("%d",m->competition))) return -1;
+    if (addon_past(path,"Finals")) return m->final ? 6 : -1;
+    return starts(*path,"team/") ? -1 : 7;
+}
+/* The add-ons of a pack in use: the lines "number = folder" of its addon_config.ini, by number. */
+typedef struct { int number; const char *name; } Addon;
+static int cmp_addon(const void *a,const void *b) { const Addon *x=a,*y=b; return (x->number>y->number)-(x->number<y->number); }
+static size_t addon_list(const char *dir,Addon *out,size_t most) {
+    char line[256]; size_t n=0; FILE *f=fopen(lt_text("%s/addon_config.ini",dir),"r");
+    if (!f) return 0;
+    while (n<most && fgets(line,sizeof(line),f)) {
+        char *end, *name=strchr(line,'='); const long number=strtol(line,&end,10);
+        if (!name || end==line || number<0) continue;
+        while (*++name==' ' || *name=='\t') {}
+        size_t len=strcspn(name,"\r\n#;"); while (len && (name[len-1]==' ' || name[len-1]=='\t')) --len;
+        name[len]=0;
+        if (!len || strstr(name,"..") || strpbrk(name,"/\\:")) continue;
+        out[n++]=(Addon){(int)number,lt_text("%s",name)};
+    }
+    fclose(f);
+    qsort(out,n,sizeof(*out),cmp_addon);
+    return n;
+}
+typedef struct { CpkFile f; int rank; } AddonFile;
+static int cmp_addon_file(const void *a,const void *b) { const AddonFile *x=a,*y=b; const int c=strcmp(x->f.key,y->f.key); return c ? c : (x->rank>y->rank)-(x->rank<y->rank); }
+#define ADDON_MOST 64
+/* The files of a mod folder for a match (NULL: without its AddOn folder), where `from` is the stadium's id in the pack. Of the
+ * files with one path the add-ons' come first, in Football Life's order. Returns a number that stands for the choice, scenes aside. */
+static uint64_t folder_match(Cpk *c,const char *dir,const char *from,const LaterMatch *m) {
+    LaterList l={0}; Grow all={0}; uint64_t mark=14695981039346656037ull; Addon in[ADDON_MOST]; const char *home=lt_text("%s/AddOn",dir);
+    const size_t adds=m && is_dir(home) ? addon_list(home,in,ADDON_MOST) : 0;
+    folder_files(&l,dir,strlen(dir),"addon");
+    const size_t own=l.n;
+    for (size_t i=0;i<own;++i) { const AddonFile a={{NULL,l.f[i].path,0,l.f[i].size,l.f[i].host},ADDON_OTHER*ADDON_MOST-1}; gput(&all,&a,sizeof(a)); }
+    for (size_t a=0;a<adds;++a) {
+        const size_t was=l.n; const char *one=lt_text("%s/%s",home,in[a].name); folder_files(&l,one,strlen(one),NULL);
+        for (size_t i=was;i<l.n;++i) {
+            const char *path=l.f[i].path; const int step=addon_step(&path,from,m);
+            if (step<0) continue;
+            const AddonFile f={{NULL,lt_text("%s",path),0,l.f[i].size,l.f[i].host},step*ADDON_MOST+(int)a}; gput(&all,&f,sizeof(f));
+        }
+    }
+    AddonFile *f=(AddonFile *)(void *)all.p; const size_t n=all.n/sizeof(*f); size_t k=0;
+    for (size_t i=0;i<n;++i) { f[i].f.key=lt_text("%s",f[i].f.path); lowercase(f[i].f.key); }
+    if (n) qsort(f,n,sizeof(*f),cmp_addon_file);
+    *c=(Cpk){lt_text("%s",dir),lt_get((n+1)*sizeof(*c->f)),0};
+    for (size_t i=0;i<n;++i) {
+        if (k && !strcmp(c->f[k-1].key,f[i].f.key)) continue;
+        c->f[k++]=f[i].f;
+        if (f[i].rank!=ADDON_OTHER*ADDON_MOST-1 && starts(f[i].f.key,"asset/")) for (const char *t=f[i].f.host;*t;++t) mark=(mark^(uint8_t)*t)*1099511628211ull;
+    }
+    c->n=k;
+    return mark;
+}
+/* What the add-ons can add to the size of the stadium, whatever the match: for each path its largest file. */
+static int64_t addon_room(const char *dir,const char *from) {
+    Addon in[ADDON_MOST]; const char *home=lt_text("%s/AddOn",dir); LaterList l={0}; Grow all={0}; int64_t room=0;
+    const size_t adds=is_dir(home) ? addon_list(home,in,ADDON_MOST) : 0;
+    for (size_t a=0;a<adds;++a) { const char *one=lt_text("%s/%s",home,in[a].name); folder_files(&l,one,strlen(one),NULL); }
+    for (size_t i=0;i<l.n;++i) {
+        char *key=lt_text("%s",l.f[i].path); lowercase(key); const char *at=strstr(key,"asset/model/bg/");
+        if (!at) continue;
+        const AddonFile f={{(char *)at,NULL,0,l.f[i].size,NULL},(int)-(l.f[i].size>>10)}; gput(&all,&f,sizeof(f)); /* the largest first */
+    }
+    AddonFile *f=(AddonFile *)(void *)all.p; const size_t n=all.n/sizeof(*f);
+    if (n) qsort(f,n,sizeof(*f),cmp_addon_file);
+    for (size_t i=0;i<n;++i) if (!i || strcmp(f[i].f.key,f[i-1].f.key)) {
+        int64_t was=0; const int here=is_file(lt_text("%s/%s",dir,f[i].f.key),&was);
+        if (strstr(f[i].f.key,lt_text("/%s/",from)) && here) room+=f[i].f.size>was ? f[i].f.size-was : 0; else room+=f[i].f.size;
+    }
+    return room;
 }
 static Span load(LaterFile *f) {
     if (f->d.p) return f->d;
@@ -299,7 +417,8 @@ static uint64_t *map_at(Map *m,uint64_t key,int add) {
         for (size_t i=0;i<m->cap;++i) if (m->k[i]) *map_at(&b,m->k[i],1)=m->v[i];
         *m=b;
     }
-    if (!m->cap || !key) return NULL;
+    if (!key) return add ? lt_get(sizeof(uint64_t)) : NULL; /* a damaged scene may have nameless things: they are not found again */
+    if (!m->cap) return NULL;
     size_t i=(size_t)((key*CK2)>>32)&(m->cap-1);
     while (m->k[i] && m->k[i]!=key) i=(i+1)&(m->cap-1);
     if (!m->k[i]) { if (!add) return NULL; m->k[i]=key; ++m->n; }
@@ -693,10 +812,15 @@ static Span fm_see_through(Span m,const uint8_t *glows) {
 /* The brightest a glow gets: at the exposure of the surroundings at night, 1/128, a picture's full colour is just past white.
  * The later game's glow of 5000 is 39 times white there; its tone curve keeps that red, here it turned pink. */
 #define GLOW_MOST 160.0f
+/* Some packs have models whose last few bytes, the zeros after the names, are missing. */
+static Span fm_whole(Span m) {
+    const uint64_t end=(uint64_t)r32(m,0x30)+r32(m,0x34); if (end<=m.n || end>m.n+16) return m;
+    const Span out={lt_get((size_t)end),(size_t)end}; memset(out.p,0,out.n); memcpy(out.p,m.p,m.n); return out;
+}
 /* Glowing materials as this game's unlit one that shows a picture as it is (fmdl_glow). Its ConstantSRGB darkens the
  * picture first, and with that the red shell of the Allianz Arena was dull but for its brightest rows. */
 static Span fm_glow(Span m) {
-    const Fm f=fm_read(m); static const int need[]={4,6,7,8,12};
+    m=fm_whole(m); const Fm f=fm_read(m); static const int need[]={4,6,7,8,12};
     for (int i=0;i<5;++i) if (!f.b[need[i]].has) return m;
     if (!f.s[0].has || !f.s[3].has || f.s[3].off+f.s[3].size!=f.z1) return m;
     Names nm=names_of(&f); Grow links={0}, pairs={0}, more={0}; int unlit=-1; static const float ones[4]={1,1,1,1}, most[4]={GLOW_MOST,0,0,0}; gput(&more,ones,16); gput(&more,most,16);
@@ -1442,8 +1566,8 @@ static Span fm_pitch(Span m,Grow tris) {
 }
 
 /* ---- the stadium ---- */
-typedef struct { const char *mod, *cpk, *from, *tag, *game, *later; int64_t at; } LaterStadium;
-typedef struct { LaterList tex, rest, loose; PkList pk; Pk *light[2]; Cpk game, donor, pitch, common, later[24]; size_t laters; const LaterStadium *s; } Later;
+typedef struct { const char *mod, *cpk, *from, *tag, *game; const LaterMatch *match; } LaterStadium; /* cpk: its archive, NULL when its files lie in the mod's folder; match: which add-ons, NULL: none */
+typedef struct { LaterList tex, rest; PkList pk; Pk *light[2]; Cpk game, donor, pitch, common, mod; const LaterStadium *s; } Later;
 static const char *swap_tag(const char *path,const char *from,const char *to) { char *p=lt_text("%s",path); replace((Span){(uint8_t *)p,strlen(p)},from,to); return p; }
 /* The spelling packs use: "Asset/", "/#Win/". */
 static const char *nice(const char *path) {
@@ -1457,26 +1581,10 @@ static int game_archive(Later *l,Cpk *c,const char *name) {
     const CpkFile *f=cpk_get(&l->game,lt_text("asset/model/bg/%s.cpk",name));
     return f && cpk_open(c,l->game.host,f->off);
 }
-static void loose_files(Later *l,const char *dir,size_t root) {
-    DIR *d=opendir(dir);
-    if (!d) return;
-    for (struct dirent *e;(e=readdir(d));) {
-        if (e->d_name[0]=='.' || (strlen(dir)==root && !ci_cmp(e->d_name,"addon"))) continue;
-        const char *child=lt_text("%s/%s",dir,e->d_name); int64_t size;
-        if (is_dir(child)) loose_files(l,child,root+0);
-        else if (is_file(child,&size) && !ends(child,".cpk")) list_ref(&l->loose,child+root+1,child,0,size);
-    }
-    closedir(d);
-}
-/* A shared file: the pack's own, then the later game's, whose name may hold the stadium's first id. */
+/* A shared file, from the mod: its name may hold the stadium's first id. */
 static LaterFile *shared(Later *l,const char *path) {
-    LaterFile *f=list_find(&l->loose,path); static LaterFile from; const char *was=swap_tag(path,l->s->tag,l->s->from);
-    if (f) return f;
-    for (size_t i=0;i<l->laters;++i) {
-        const CpkFile *c=cpk_get(&l->later[i],path); if (!c) c=cpk_get(&l->later[i],was);
-        if (c) { from=(LaterFile){c->path,{NULL,0},l->later[i].host,c->off,c->size}; return &from; }
-    }
-    return NULL;
+    static LaterFile from; const CpkFile *c=cpk_get(&l->mod,path); if (!c) c=cpk_get(&l->mod,swap_tag(path,l->s->tag,l->s->from));
+    return c ? from=cpk_file(&l->mod,c), &from : NULL;
 }
 static uint32_t tex_format(LaterFile *f) {
     uint8_t h[0x20];
@@ -1590,9 +1698,35 @@ static int same_file(LaterFile *a,LaterFile *b) {
     if (a->d.p==NULL && b->d.p==NULL && a->size!=b->size) return 0;
     const Span x=load(a), y=load(b); return x.n==y.n && !memcmp(x.p,y.p,x.n);
 }
+/* This game's picture for one a pack leaves to its own game: that game has newer clothes and cameras beside the pitch. The
+ * same thing without the year in its name, else the closest name, of the same kind. */
+static const char *plain_name(const char *name,char kind[4]) {
+    char *p=lt_text("%s",name), *w=p; lowercase(p); snprintf(kind,4,"%s","");
+    static const char *const kinds[]={"_bsm","_nrm","_srm","_mtl","_mtm"};
+    for (int i=0;i<5;++i) { char *k=strstr(p,kinds[i]); if (k) { snprintf(kind,4,"%s",i>2 ? "mt" : kinds[i]+1); *k=0; } }
+    for (const char *r=p;*r;) {
+        if (r[0]=='2' && r[1]=='0' && isdigit((uint8_t)r[2]) && isdigit((uint8_t)r[3])) { r+=4; if (isalpha((uint8_t)*r) && (!r[1] || r[1]=='_')) ++r; if (w>p && w[-1]=='_') --w; continue; }
+        *w++=*r++;
+    }
+    *w=0; return p;
+}
+static const CpkFile *closest_picture(const Cpk *c,const char *folder,const char *name) {
+    char kind[4], other[4]; const char *want=plain_name(name,kind); const CpkFile *best=NULL; size_t most=2, extra=0; const size_t len=strlen(want);
+    if (!*kind) return NULL;
+    char *dir=lt_text("%s",folder); lowercase(dir);
+    for (size_t i=0;i<c->n;++i) {
+        const char *key=c->f[i].key; if (!starts(key,dir) || strchr(key+strlen(dir),'/') || !ends(key,".ftex")) continue;
+        const char *has=plain_name(key+strlen(dir),other); size_t n=0; const size_t all=strlen(has);
+        if (strcmp(kind,other)) continue;
+        while (n<len && has[n]==want[n]) ++n;
+        if (n==len && all==len) return &c->f[i];
+        if (n>most || (n==most && best && all<extra)) { best=&c->f[i]; most=n; extra=all; }
+    }
+    return best;
+}
 static void own_pictures(Later *l) {
     static const char common[]="/Assets/pes16/model/bg/common/", demo[]="/Assets/pes16/demo/"; const char *tag=l->s->tag, *own=lt_text("/Assets/pes16/model/bg/%s/sourceimages/tga/",tag);
-    Grow uses={0}; size_t copied=0, absent=0;
+    Grow uses={0}; size_t copied=0, absent=0, instead=0;
     for (size_t i=0;i<l->pk.n;++i) for (size_t j=0;ends(l->pk.k[i].path,".fpk") && j<l->pk.k[i].n;++j) {
         const Span m=l->pk.k[i].f[j].d;
         if (!is_model(&l->pk.k[i].f[j])) continue;
@@ -1616,6 +1750,7 @@ static void own_pictures(Later *l) {
             const char *file=lt_text("%s.ftex",u[i].name);
             if (list_find(&found,file)) continue;
             LaterFile *f=shared(l,lt_text("%s%s",inner,file)); const CpkFile *c=f ? NULL : cpk_get(&l->common,lt_text("%s%s",inner,file));
+            if (!f && !c && (c=closest_picture(&l->common,inner,u[i].name))) ++instead;
             if (f && tex_format(f)<12) list_ref(&found,file,f->host,f->off,f->size); else if (c) list_ref(&found,file,l->common.host,c->off,c->size); else ++absent;
         }
         const char *to=own, *second=is_demo ? lt_text("/Assets/pes16/model/bg/%s/demo/sourceimages/tga/",tag) : lt_text("/Assets/pes16/model/bg/%s/%s",tag,u[a].folder+strlen(common));
@@ -1633,13 +1768,38 @@ static void own_pictures(Later *l) {
         const size_t len=strlen(to), room=strlen(u[a].folder);
         for (size_t i=a;i<b;++i) { memset(u[i].text,0,room); memcpy(u[i].text,to,len); ftex_put16(u[i].record+2,(uint32_t)len); }
     }
-    if (copied || absent) printf("Sidest: %s: %zu shared pictures added, %zu not found\n",tag,copied,absent);
+    if (copied || absent) printf("Sidest: %s: %zu shared pictures added, %zu of them this game's for ones the pack does not bring, %zu not found\n",tag,copied,instead,absent);
+}
+#define GOAL_POST "Asset/model/bg/common/goal/#Win/goal_post.fpk"
+/* Files every stadium of this game reads from its shared archive, under the same path and in the same form as in a pack: goal
+ * posts, the look of the nets, seat plans, the crowd's flags, the light on wet grass, blades of grass, screens. In the stadium's
+ * archive they come before the shared ones, since the archive opened last is searched first. Only what this game has
+ * there: the nets' shapes, the 3D grass and the snow of later games stay out. */
+static void shared_files(Later *l) {
+    static const char *const kinds[]={"goal/sourceimages/","effect/texture/","turf3d/sourceimages/#windx11/grassfin_","tv/common/sourceimages/#windx11/bg_basic_",
+        "pitch/sourceimages/#windx11/pitch_effects_","cheer/","edit/audi/sourceimages/au_seat_ed"}; static const char root[]="asset/model/bg/common/"; size_t n=0; int post=0;
+    for (size_t i=0;i<l->mod.n;++i) {
+        const CpkFile *f=&l->mod.f[i], *here=starts(f->key,root) ? cpk_get(&l->common,f->key) : NULL; LaterFile x=cpk_file(&l->mod,f);
+        if (!here) continue;
+        if (!ci_cmp(f->key,GOAL_POST) || !ci_cmp(f->key,GOAL_POST "d")) { pk_add(&l->pk,lt_text("%s",here->path),load(&x)); ++post; continue; }
+        int kind=0; for (size_t k=0;k<sizeof(kinds)/sizeof(*kinds);++k) kind|=starts(f->key+strlen(root),kinds[k]);
+        if (!kind || !(ends(f->key,".ftex") ? tex_format(&x)<12 : ends(f->key,".png"))) continue;
+        const Span d=load(&x);
+        if (ends(f->key,".ftex") ? !ftex_u16(d.p+0x0A) || !ftex_u16(d.p+0x0C) : d.n<33 || memcmp(d.p,"\x89PNG\r\n\x1a\n",8) || d.p[25]!=3) continue; /* one pack has an empty picture; the game reads pictures with a palette */
+        LaterFile *to=list_add(&l->rest,here->path); to->d=d; ++n;
+        if (ends(f->key,".ftex") && ftex_is_short(d.p,d.n<0x40+16*FTEX_MOST_MIPS ? d.n : 0x40+16*FTEX_MOST_MIPS)) { size_t len=0; uint8_t *made=ftex_mend(d.p,d.n,&len); if (made) { to->d=span_copy((Span){made,len}); free(made); } }
+    }
+    for (int scene=0;post==1 && scene<2;++scene) { /* one half of the goal posts: the other is this game's */
+        const char *path=scene ? GOAL_POST "d" : GOAL_POST; const CpkFile *c=cpk_get(&l->common,path);
+        if (c && !pk_find(&l->pk,path)) { LaterFile x=cpk_file(&l->common,c); pk_add(&l->pk,c->path,load(&x)); }
+    }
+    if (n || post) printf("Sidest: %s: %zu shared files of its own%s\n",l->s->tag,n,post ? ", and its goal posts" : "");
 }
 /* An invisible model for each one a scene names and its package lacks: a missing one crashes the game. */
 static void missing_models(Later *l) {
     for (size_t i=0;i<l->pk.n;++i) {
         Pk *scene=&l->pk.k[i];
-        if (!ends(scene->path,".fpkd") || !starts(scene->path,lt_text("asset/model/bg/%s/",l->s->tag))) continue;
+        if (!ends(scene->path,".fpkd") || !(starts(scene->path,lt_text("asset/model/bg/%s/",l->s->tag)) || starts(scene->path,GOAL_POST))) continue;
         char *path=lt_text("%s",scene->path); path[strlen(path)-1]=0;
         Pk *k=pk_find(&l->pk,path); Grow add={0}; const Span *small=NULL; size_t n=0;
         if (!k) continue;
@@ -1749,20 +1909,12 @@ static void later_plain(Later *l,const LaterStadium *s) {
 }
 static void later_translate(Later *l,const LaterStadium *s) {
     later_open(l,s);
-    DIR *d=s->later ? opendir(lt_text("%s/Data",s->later)) : NULL;
-    for (struct dirent *e;d && (e=readdir(d));) if ((starts(e->d_name,"dt12") || starts(e->d_name,"dt30") || starts(e->d_name,"dt19")) && ends(e->d_name,".cpk") && l->laters<24) l->laters+=(size_t)cpk_open(&l->later[l->laters],lt_text("%s/Data/%s",s->later,e->d_name),0);
-    if (d) closedir(d);
-    loose_files(l,s->mod,strlen(s->mod));
-    for (size_t i=0;i<l->loose.n;++i) { LaterFile f=l->loose.f[i]; sort_file(l,&f); }
+    folder_match(&l->mod,s->mod,s->from,s->match);
+    for (size_t i=0;i<l->mod.n;++i) { LaterFile f=cpk_file(&l->mod,&l->mod.f[i]); sort_file(l,&f); }
     Cpk own;
     if (s->cpk) {
-        if (!cpk_open(&own,s->cpk,s->at)) lt_fail("%s cannot be read",base_name(s->cpk));
-        for (size_t i=0;i<own.n;++i) { LaterFile f={own.f[i].path,{NULL,0},own.host,own.f[i].off,own.f[i].size}; sort_file(l,&f); }
-    }
-    for (size_t a=0;a<l->laters;++a) for (size_t i=0;i<l->later[a].n;++i) { /* what the later game keeps outside the stadium's archive */
-        const CpkFile *c=&l->later[a].f[i];
-        if (!strstr(c->key,s->from) || (!starts(c->key,lt_text("asset/model/bg/common/ad/#win/ad_%s_",s->from)) && !starts(c->key,"common/bg/model/bg/"))) continue;
-        LaterFile f={c->path,{NULL,0},l->later[a].host,c->off,c->size}; sort_file(l,&f);
+        if (!cpk_open(&own,s->cpk,0)) lt_fail("%s cannot be read",base_name(s->cpk));
+        for (size_t i=0;i<own.n;++i) { LaterFile f=cpk_file(&own,&own.f[i]); sort_file(l,&f); }
     }
     if (!pk_find(&l->pk,lt_text("Asset/model/bg/%s/#Win/%s.fpk",s->tag,s->tag))) lt_fail("it has no stadium model");
     int tv=0;
@@ -1773,7 +1925,7 @@ static void later_translate(Later *l,const LaterStadium *s) {
     int donor_names=0;
     for (size_t i=0;i<l->tex.n;++i) donor_names|=contains(base_name(l->tex.f[i].path),"st001");
     for (size_t i=0, n=l->pk.n;!donor_names && i<n;++i) if (pk_rename(&l->pk.k[i],"st001",s->tag)) donor_textures(l,&l->pk.k[i],&l->donor,"st001",0);
-    fill_parts(l); lay_pitch(l); lay_lights(l); own_pictures(l); older_packages(l); covers_open(l); missing_models(l);
+    fill_parts(l); lay_pitch(l); lay_lights(l); own_pictures(l); older_packages(l); covers_open(l); shared_files(l); missing_models(l);
     for (size_t i=0;i<l->tex.n;++i) { /* a wrong size table, see sidest_ftex.h */
         LaterFile *f=&l->tex.f[i]; uint8_t head[0x40+16*FTEX_MOST_MIPS]; size_t n=f->d.p ? f->d.n : (size_t)f->size; if (n>sizeof(head)) n=sizeof(head);
         if (f->d.p) memcpy(head,f->d.p,n); else if (host_read(f->host,head,n,f->off)) lt_fail("cannot read %s",f->path);

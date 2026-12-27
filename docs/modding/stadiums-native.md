@@ -6,6 +6,26 @@ Four read-only Sonnet agents researched it; the orchestrator compared Camp Nou a
 Seen in a match so far: the lights only. Built since: a later game's stadium archive is translated by the loader itself
 (next section).
 
+## The mod folder is all there is (user decision, 2026-12-27; checked offline, not yet seen in a match)
+
+Players do not have Football Life. The loader no longer looks for it: a stadium's own folder is the only source, whether
+its files lie loose, as packs come, or in `stNNN.cpk`. `PES_LATER_GAME`, folders that only hold a picture and the converted copies of
+stadiums are gone from the loader; `sidest_stadiums.py --convert-stadiums` still converts, to compare.
+
+- **Allianz Arena as a complete pack** (1,104 files, 418 MB, made from an installation) gives what the version confirmed in a match gave:
+  367 loose files and 656 of the archive, all the same [V]. Its day opening is in the pack: `ent_001_aerial_st011_cam_df`,
+  `ent_obj_stadiumbg_st011_df` and `light_config_df`. Without an `_env_df` of its own it gets this game's st002 light.
+- **Names every stadium shares.** Real packs replace `passage_01` to `03`, `ent_*_st000_*` and st002's aerial opening, since Football Life's tools
+  use a pack for its stadium only. Here they get the stadium's own names (`try_shared_tunnel`, `try_shared_around`, the end of
+  `demo_all`). A tunnel's inner folders keep the length of their name (`passage_02` is `passage037`, `tunnel` is `tun037`). An aerial opening is
+  taken only if the pack's `table_ent.bin` plays it for a stadium, or without a table if the scene of the people on the pitch shows it.
+- **What a pack leaves to its game:** pictures of staff and cameras are this game's, the same name without the year or the closest
+  (`closest_picture`); motions are the closest name and number (`demo_motion`); walk-out cameras and players this game's for that
+  tunnel. The look of these is a guess until seen in a match.
+- **13 packs of Football Life translate offline [V]**, at most 1.1 s each, 11 of them with their own tunnel. Faults this found: Anfield crashed the
+  loader (a scene with nameless entries, `map_at`), Wanda has models without their last bytes (`fm_whole`).
+- **`AddOn` is used** (2026-12-27, not seen in a match yet): see "The AddOn folder" below.
+
 ## Translated by the loader (`src/sidest_later.h`, built 2026-12-25, Camp Nou confirmed in a match)
 
 **Use:** put the later game's own archive in a mod folder, unchanged: `Sidest/stadiums/<name>/Asset/model/bg/stNNN.cpk`.
@@ -25,11 +45,10 @@ converter counts up from 1) and remembered in `Sidest/_maps/stadium-ids.txt`. An
 - **Pitch:** st015's grass in the stadium's shape, with the later game's pictures: lines A to R, wear G to G, field B to B; mowing at 0.4
   of the contrast around 113.6 and 131, green turned round. Wear outside the field is scaled by 0.65. The numbers come from six stadiums
   both games have, mostly from Camp Nou [I]. Lost: `pitch_detail`, the slope table, withering.
-- **Shared pictures** come from an installed Football Life or PES 2021 (looked for on the drives; `PES_LATER_GAME` names the folder). For
-  Camp Nou 194 are added and 32 are in neither game; the converter leaves the same ones out.
+- **Shared pictures** come from the pack, else from this game (above).
 - **When it fails** (damaged archive, too large): the reason is logged and this game's st001 is served under the id, since a
   match in a stadium without files crashes. 217 damaged runs with address and undefined-behaviour checks: no bad access.
-- **Not ported yet:** packs that come as folders (they still use the converted copy), community textures with one mip.
+- **Not ported yet:** community textures with one mip.
 - **Odd-sized pictures** are taken as they are. Tools that count width x height instead of whole 4 x 4 blocks write a short size table; that is
   mended when read (`src/sidest_ftex.h`). 100 of 1,014 such pictures on disk needed it, all could be mended [V].
 
@@ -37,7 +56,7 @@ converter counts up from 1) and remembered in `Sidest/_maps/stadium-ids.txt`. An
 
 Football Life keeps these outside the stadium's archive: scenes, tunnel and surroundings in `dt12_g4.cpk`, the shape of the stands
 (`hit_stand.geom`) and the menu picture in `dt15_x64.cpk`. For a stadium used as its original archive the loader adds them to this
-game's `dt12_ps4.cpk` and `dt15_ps4.cpk` under the new id. Without an installed later game the default scenes play.
+game's `dt12_ps4.cpk` and `dt15_ps4.cpk` under the new id. What a pack does not bring plays as this game's default.
 
 - **When:** as the game starts, since an archive lists every file's size: 0.2 s for Camp Nou, 46 MB stay in memory (peak 171) [V].
   Pictures (494) are read from the original file as they are asked for.
@@ -85,7 +104,9 @@ missing there while its stadium is listed was not chosen.
 - `.rpd`: 32-byte rows {name hash, size, 5, -12.0, offset}, then six sizes of a cube as R11G11B10 floats, in version 1 [V]. Football Life has
   both versions: Camp Nou's tunnel is version 1, st007, st011, st014 and st022 version 3, which this game refuses: tunnels with it work, without reflections (below).
 
-### A folder that only adds to a stadium: Allianz Arena (2026-12-25, loads and plays in a match; faults below)
+### Allianz Arena (2026-12-25, confirmed in a match 2026-12-27)
+
+This was built as a folder that only adds to a stadium of an installed Football Life; that way is gone (top of this file).
 
 Football Life's `SiderAddons/content/stadiums/common/<name>` holds little more than a menu picture; the stadium is in the game's own
 archives. Dropped in unchanged, such a folder is now used without conversion (`later_extra`): its number comes from Football Life's
@@ -342,6 +363,47 @@ stadiums converted before stay as they are. By hand it is still an option. Light
 - The game reads the stadium archive whole, so translation at load happens in Sidest's inner archive (`build_synth`,
   `synth_read`) or in the game's texture loader. Sizes must be known before. BC7 to DXT5 is the slow step (14 to 94 s
   a pack in Python) [A].
+
+## The AddOn folder (2026-12-27, built, not seen in a match)
+
+What Football Life's `StadiumServer` does [V: `SiderAddons/modules/common/stadiums.lua`, `check_for_addon_override`], and Sidest now too:
+
+- `AddOn/addon_config.ini` lists the add-ons in use, `number = folder`. No list, no add-ons. The lowest number wins at each step.
+- The first of these that holds a file is taken, before the pack's own file. `<id>` is the stadium's id in the pack (its model's
+  `stNNN`), `<when>` is `Summer_Day`, `Summer_Night`, `Winter_Day` or `Winter_Night`, `<sky>` is `Fine`, `Rainy` or `Snowy`:
+  1 `<id>/<when>/<sky>`, 2 `<id>/<when>`, 3 `<id>/Any_Weather/<sky>`, 4 `<id>/Any_Weather`, 5 `Global`,
+  6 `Comp/<competition>/Finals` (finals only), 7 `Comp/<competition>`.
+- Not done: `Comp/<id>/Team/<team>` and `force_weather.ini` (no pack here has either), Football Life's own `Super-Global` folder.
+- Competitions have the same numbers in both games: 2 to 4 Champions League, 5 and 6 Europa League, 7 Super Cup. Stages differ: this game counts
+  competition * 200 + stage (table at guest 0x29ccec0) [V], Football Life competition + 1024 * n. Sidest uses the plain number, for
+  which every pack has a folder. An exhibition match is 65535 there; that this game gives 0 or 0xffff for it is assumed [A].
+- The match is read from the setup block (`pes_match_setup`): competition +2, stage +8 (0x35 is the final), and the settled stadium, time,
+  weather and season at +0x64, +0x68, +0x6c, +0x70 (guest 0x15a5900; "random" is settled before) [V]. This game has no snow to choose.
+- The choice is made each time the game starts to read the stadium's archive. It does not read a stadium again that is already
+  loaded (guest 0x1573a10), so two matches in a row there would share the first one's files: P-008 closes it first when the choice changed.
+- Scenes (opening, tunnel, cameras, `common/demo`) are listed once at the start. Day, night and rain come from the scene's name (`_df`, `_dr`, `_nf`,
+  `_nr`), the season is ignored, and `Comp` is not looked at: the one pack with scenes there (San Siro) has its own ones again, but for one file [V].
+
+Shared files (`common/...`), from an add-on or the pack itself: the game mounts `common.cpk` at the start and the stadium's archive later, and searches
+the newest mount first [V: guest 0x1572ed0]. So a file in the stadium's archive under its shared path takes the place of the game's. Carried that way, only where
+this game has the same path: `goal/sourceimages` (nets, posts), `goal/#win/goal_post`, `effect/texture`, `turf3d/.../grassfin`,
+`tv/common/.../bg_basic`, `pitch/.../pitch_effects`, `cheer`, `edit/audi/.../au_seat_ed` (seat plans, any size). Pictures the stadium's models
+name (staff bibs, boards, screens, lines) come in with the models, as before.
+
+What packs have there and this game cannot use:
+
+- Net shapes (`goalnet_*.fpk`): ten times larger cloth of the later game; the nets keep this game's shape with the pack's look.
+- `turf3dtexlodu4.fmdl` (3D grass, 4.9 MB against 0.35), snow, `lut_*_demo`, `lut_h_*` and `lut_sepia_*`, `Fox/Asset`.
+- **Grass colour** (`turf_bsm_alp_rgba32`): this game's is `pitch02_d/n_bsm_alp` (guest 0x1d38ce0) [V], but the values are not on one scale: here
+  51, 64, 28; Football Life's standard 18, 56, 8; packs 48 to 61, 74 to 86, 15 to 36. Needs a look at a match before a rule is chosen.
+- No pack has commentary in its `AddOn`.
+
+All 14 packs tried translate for 7 kinds of match, largest archive Anfield (483 MB set aside, the limit is 512); Allianz Arena comes out byte for byte as before [V].
+
+**Crash in the Pizjuan's tunnel (user's match 2026-12-27, fixed, confirmed by the user the same day):** guest 0x27a9349 (animation reader), an unaligned write. The
+pack leaves out four walks it expects in Football Life. For the two `_eyes_target` ones (3 bones) the loader had taken the closest name, a
+body's motion (15 bones), which wrote past the eyes' memory. A missing motion is now only replaced by one of the same kind
+(`motion_kind`); for balls, cups and hands there is none.
 
 ## Order of work (proposed)
 

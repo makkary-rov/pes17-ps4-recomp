@@ -8,8 +8,8 @@
  *   files become a generated stNNN.cpk, the stadium gets a row in Stadium.bin and an id in the
  *   stadium list, and the pack's other stadium files go where the game keeps those of other stadiums.
  *   Of a pack's walk-out table (table_ent.bin) only the rows for its stadium are used.
- * - A pack made for a later game is replaced by its converted copy in Sidest/_converted/<Name>, which
- *   the launcher makes (scripts/sidest_stadiums.py); without one it is not used. */
+ * - A pack made for a later game (Football Life, PES 2021) is used as it comes too: its files are
+ *   translated when the game reads them (sidest_later.h). */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "runtime_sidest.h"
@@ -70,8 +70,7 @@ struct Pack {
     int hot_lock; const SynthFile *hot; unsigned char *hot_mem; size_t hot_len; /* the generated file read last */
     char *scenes; int scenes_rank; /* its table_ent.bin */
     Override archive; /* Asset/model/bg/stNNN.cpk */
-    int64_t later_at; /* where in `later` the archive starts */
-    char *later, *home; char from[8]; int state; /* a later game's own archive, its mod folder and its id there: translated when read (0 not yet, 1 done, -1 failed) */
+    char *later, *home; char from[8]; int shares; int addons; uint64_t chosen; int state; /* made for a later game: its archive (NULL: its files lie in the folder), its mod folder and its id there, whether it brings scenes every stadium shares, whether it has add-ons and which its archive was made with; translated when read (0 not yet, 1 done, -1 failed) */
 };
 static Override *overrides;
 static size_t override_total;
@@ -287,31 +286,31 @@ static int is_later_pack(const Pack *p,const char *mod_path) {
     free(d);
     return later;
 }
-static Pack *later_pack(const Mod *m);
+static Pack *later_pack(const Mod *m,const Pack *found);
 static int later_id(Pack *p,const char *dir,unsigned char taken[256]);
 static int later_loose(Collect *c,const Pack *p);
-static void later_scenes(Collect *c,const Pack *p);
+static void later_scenes(Collect *c,Pack *p);
 static void later_presets(Collect *c,const Pack *p);
 static int name_archive(Pack *p);
-/* The pack to use for a mod in "stadiums": the mod itself, or its converted copy, whose path then
- * takes the place of the mod's. NULL when there is none to use. */
-static Pack *choose_pack(Mod *m,const char *dir) {
-    Pack *p=detect_pack(m);
-    if (!p && (p=later_pack(m))) return p;
-    int later=p && is_later_pack(p,m->path);
-    if ((p && !later) || ci_cmp(m->category,"stadiums")) return p;
-    Mod made=*m; char path[2048];
-    int fits=(size_t)snprintf(path,sizeof(path),"%s/_converted/%s",dir,m->name)<sizeof(path);
-    made.path=path;
-    Pack *copy=fits ? detect_pack(&made) : NULL;
-    free_pack(p);
-    if (copy) {
-        char *own=copy_string(path);
-        if (!own) { free_pack(copy); return NULL; }
-        free(m->path); m->path=own;
-    } else if (later)
-        printf("Sidest: stadiums/%s is made for a later game and not converted: start the game from the launcher, which converts it\n",m->name);
-    return copy;
+/* The folder with the pack's "Asset/model/bg": the mod's own, or the only one inside it that has it, for a mod unpacked
+ * with a folder around it (at most two). */
+static int pack_folder(const char *dir,int depth,char out[2048]) {
+    char path[2300]; int found=0;
+    if ((size_t)snprintf(path,sizeof(path),"%s/Asset/model/bg",dir)<sizeof(path) && is_dir(path)) return (size_t)snprintf(out,2048,"%s",dir)<2048;
+    DIR *d=depth ? opendir(dir) : NULL;
+    for (struct dirent *e;d && (e=readdir(d));) {
+        char in[2048];
+        if (e->d_name[0]=='.' || !ci_cmp(e->d_name,"AddOn") || (size_t)snprintf(path,sizeof(path),"%s/%s",dir,e->d_name)>=sizeof(path) || !is_dir(path)) continue;
+        if (pack_folder(path,depth-1,in) && ++found==1) memcpy(out,in,sizeof(in));
+    }
+    if (d) closedir(d);
+    return found==1;
+}
+/* The pack to use for a mod in "stadiums", NULL when there is none. */
+static Pack *choose_pack(const Mod *m) {
+    Pack *p=detect_pack(m), *later=later_pack(m,p);
+    if (later) free_pack(p);
+    return later ? later : p;
 }
 static int read_all(int fd,void *buf,size_t n,int64_t off);
 /* The mended copy of a texture, or NULL when it needs none. */
@@ -476,28 +475,31 @@ int sidest_configure(const char *dir) {
     for (size_t i=0;i<n;++i) mods[i].rank=(int)i;
     apply_load_order(dir,mods,n);
     Collect c={0};
+    for (size_t i=0;i<n;++i) {
+        char inside[2048]; char *own;
+        if (ci_cmp(mods[i].category,"stadiums") || !pack_folder(mods[i].path,2,inside) || !strcmp(inside,mods[i].path) || !(own=copy_string(inside))) continue;
+        free(mods[i].path); mods[i].path=own;
+    }
     unsigned char taken[256]={0}; /* the ids of the other packs, for stadiums that get theirs here */
-    for (size_t i=0;i<n;++i) for (int k=0;k<2;++k) {
-        char made[2048]; Mod m=mods[i];
-        if (k) { if ((size_t)snprintf(made,sizeof(made),"%s/_converted/%s",dir,m.name)>=sizeof(made)) continue; m.path=made; }
-        Pack *p=detect_pack(&m);
-        if (p) taken[p->id]=1;
+    for (size_t i=0;i<n;++i) {
+        Pack *p=detect_pack(&mods[i]);
+        if (p && !is_later_pack(p,mods[i].path)) taken[p->id]=1;
         free_pack(p);
     }
     for (size_t i=0;i<n && !bad;++i) {
-        Pack *p=choose_pack(&mods[i],dir);
+        Pack *p=choose_pack(&mods[i]);
         if (p) {
             char model[2200]; snprintf(model,sizeof(model),"%s/Asset/model/bg/%s",mods[i].path,p->tag);
             /* collect_synth keeps paths relative to the mod folder: Asset/model/bg/stNNN/... */
             char bg[2200]; snprintf(bg,sizeof(bg),"%s/Asset/model/bg",mods[i].path);
-            if (p->id>STADIUM_LAST_ID && !p->later) printf("Sidest: stadium pack %s: the game's menu cannot show %s, its ids end at st0%d\n",mods[i].name,p->tag,STADIUM_LAST_ID);
-            int bad_scan=p->later ? later_id(p,dir,taken) || name_archive(p) : collect_synth(p,mods[i].path,strlen(mods[i].path),model,1);
-            size_t own_model=p->later ? 1 : p->count;
-            if (!bad_scan && !p->later) bad_scan=collect_synth(p,mods[i].path,strlen(mods[i].path),bg,0);
+            if (p->id>STADIUM_LAST_ID && !p->home) printf("Sidest: stadium pack %s: the game's menu cannot show %s, its ids end at st0%d\n",mods[i].name,p->tag,STADIUM_LAST_ID);
+            int bad_scan=p->home ? later_id(p,dir,taken) || name_archive(p) : collect_synth(p,mods[i].path,strlen(mods[i].path),model,1);
+            size_t own_model=p->home ? 1 : p->count;
+            if (!bad_scan && !p->home) bad_scan=collect_synth(p,mods[i].path,strlen(mods[i].path),bg,0);
             char settings[2200]; snprintf(settings,sizeof(settings),"%s/common/bg/model/bg",mods[i].path);
-            if (!bad_scan && !p->later) bad_scan=collect_settings(p,mods[i].path,strlen(mods[i].path),settings);
-            if (!bad_scan && !p->later) drop_synth_duplicates(p);
-            if (bad_scan || !own_model || (!p->later && build_synth(p))) {
+            if (!bad_scan && !p->home) bad_scan=collect_settings(p,mods[i].path,strlen(mods[i].path),settings);
+            if (!bad_scan && !p->home) drop_synth_duplicates(p);
+            if (bad_scan || !own_model || (!p->home && build_synth(p))) {
                 printf("Sidest: stadium pack %s: cannot read its model folder\n",mods[i].name);
                 free_pack(p); p=NULL;
             } else {
@@ -523,10 +525,10 @@ int sidest_configure(const char *dir) {
             printf("Sidest: stadiums/%s is not used: no stadium model in Asset/model/bg/stNNN/#Win (the layout of stadiums made for this game)\n",mods[i].name);
             continue;
         }
-        bad=p && p->later ? later_loose(&c,p) : walk(&c,mods[i].path,strlen(mods[i].path),mods[i].path,mods[i].rank,p);
-        if (p && p->later && !bad) later_scenes(&c,p);
+        bad=p && p->home ? later_loose(&c,p) : walk(&c,mods[i].path,strlen(mods[i].path),mods[i].path,mods[i].rank,p);
+        if (p && p->home && !bad) later_scenes(&c,p);
     }
-    for (size_t k=0;!bad && k<pack_total;++k) if (packs[k]->later) { later_presets(&c,packs[k]); break; }
+    for (size_t k=0;!bad && k<pack_total;++k) if (packs[k]->home) { later_presets(&c,packs[k]); break; }
     free_mods(mods,n);
     if (bad) { for (size_t i=0;i<c.count;++i) { free(c.items[i].key); free(c.items[i].name); free(c.items[i].host); free(c.items[i].mem); } free(c.items); return -1; }
     /* Same path from several mods: keep the highest rank. */
@@ -555,7 +557,7 @@ int sidest_configure(const char *dir) {
             ++own;
             if (strstr(overrides[i].key,hit)) p->has_hit=1;
         }
-        if (p->later) { printf("Sidest: stadium pack %s (%s): a later game's %s%s, translated when the game reads it\n",p->name,p->tag,p->from,p->later_at ? " from that game" : ".cpk"); continue; }
+        if (p->home) { printf("Sidest: stadium pack %s (%s): made for a later game (%s), translated when the game reads it\n",p->name,p->tag,p->from); continue; }
         printf("Sidest: stadium pack %s (%s): %zu files in a generated %s.cpk (%lld bytes), %zu other stadium files, %zu shared or AddOn files not used\n",
                p->name,p->tag,p->count,p->tag,(long long)p->total,own,p->ignored);
     }
@@ -864,146 +866,62 @@ static void read_generated(Pack *p,const SynthFile *f,unsigned char *out,size_t 
 }
 
 /* ---- stadiums of later games, as they are ---- */
+#define LATER_MOST ((int64_t)512<<20) /* the largest block P-005 gives */
 #define LATER_ROOM ((int64_t)80<<20) /* what a translation may add: shared pictures, this game's pitch, larger models */
-static char game_dir[1024], later_dir[1024];
+static char game_dir[1024];
 void sidest_game_folder(const char *game) { snprintf(game_dir,sizeof(game_dir),"%s",game ? game : ""); }
-/* An installed Football Life (2) or PES 2021 (1), 0 for any other folder. */
-static int later_kind(const char *dir) {
-    char data[1200]; int kind=0, has=0; int64_t size;
-    snprintf(data,sizeof(data),"%s/Data",dir);
-    DIR *d=opendir(data);
-    if (!d) return 0;
-    for (struct dirent *e;!has && (e=readdir(d));) has=starts(e->d_name,"dt30") && ends(e->d_name,".cpk");
-    closedir(d);
-    if (!has || !(d=opendir(dir))) return 0;
-    for (struct dirent *e;(e=readdir(d));) if (starts(e->d_name,"FL_2") && ends(e->d_name,".exe")) kind=2;
-    closedir(d);
-    snprintf(data,sizeof(data),"%s/PES2021.exe",dir);
-    return kind ? kind : is_file(data,&size);
-}
-/* The later game stadiums take shared pictures from: PES_LATER_GAME, else looked for on the drives. */
-static const char *later_game(void) {
-    static int looked;
-    const char *env=getenv("PES_LATER_GAME");
-    if (env) return *env ? env : NULL;
-    if (!looked) {
-        looked=1;
-#ifdef _WIN32
-        static const char *const in[]={"","Games/","Program Files/","Program Files (x86)/","SteamLibrary/steamapps/common/","Program Files (x86)/Steam/steamapps/common/"};
-        int best=0;
-        for (char c='A';c<='Z' && best<2;++c) {
-            char root[80]; snprintf(root,sizeof(root),"%c:/",c);
-            if (GetDriveTypeA(root)!=DRIVE_FIXED) continue;
-            for (size_t i=0;i<sizeof(in)/sizeof(*in) && best<2;++i) {
-                snprintf(root,sizeof(root),"%c:/%s",c,in[i]);
-                DIR *d=opendir(root);
-                if (!d) continue;
-                for (struct dirent *e;best<2 && (e=readdir(d));) {
-                    char dir[1024];
-                    if (e->d_name[0]=='.' || (size_t)snprintf(dir,sizeof(dir),"%s%s",root,e->d_name)>=sizeof(dir)) continue;
-                    const int kind=later_kind(dir);
-                    if (kind>best) { best=kind; memcpy(later_dir,dir,sizeof(dir)); }
-                }
-                closedir(d);
-            }
-        }
-#endif
-        if (*later_dir) printf("Sidest: shared stadium pictures come from %s\n",later_dir);
-        else printf("Sidest: Football Life or PES 2021 was not found: pictures stadiums share with others are missing\n");
-    }
-    return *later_dir ? later_dir : NULL;
-}
-/* Is the archive at byte `at` of `host` a later game's stadium `tag`? */
-static int later_archive(const char *host,int64_t at,const char *tag) {
+/* Is the archive a later game's stadium `tag`? */
+static int later_archive(const char *host,const char *tag) {
     jmp_buf out; volatile int later=0;
     lt.out=&out;
     if (!setjmp(out)) {
-        Cpk c; const CpkFile *f=cpk_open(&c,host,at) ? cpk_get(&c,lt_text("asset/model/bg/%s/#win/%s.fpkd",tag,tag)) : NULL;
-        if (f) { LaterFile x={f->path,{NULL,0},c.host,f->off,f->size}; const Span s=load(&x); later=later_scene(s.p,s.n); }
+        Cpk c; const CpkFile *f=cpk_open(&c,host,0) ? cpk_get(&c,lt_text("asset/model/bg/%s/#win/%s.fpkd",tag,tag)) : NULL;
+        if (f) { LaterFile x=cpk_file(&c,f); const Span s=load(&x); later=later_scene(s.p,s.n); }
     }
     lt_free();
     return later;
 }
-static Pack *later_new(const Mod *m,const char *tag,const char *host,int64_t at,int64_t size) {
+static int64_t folder_size(const char *dir) {
+    DIR *d=opendir(dir); int64_t all=0, size;
+    for (struct dirent *e;d && (e=readdir(d));) {
+        char child[2300];
+        if (e->d_name[0]=='.' || (size_t)snprintf(child,sizeof(child),"%s/%s",dir,e->d_name)>=sizeof(child)) continue;
+        all+=is_dir(child) ? folder_size(child) : is_file(child,&size) ? size : 0;
+    }
+    if (d) closedir(d);
+    return all;
+}
+/* `host`: its archive, or NULL when its files lie in the mod's folder. */
+static Pack *later_new(const Mod *m,const char *tag,const char *host,int64_t size) {
     Pack *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
-    p->rank=m->rank; p->total=align_up(size+LATER_ROOM); p->later=copy_string(host); p->later_at=at; p->home=copy_string(m->path);
+    jmp_buf out; volatile int64_t adds=0; char ini[2200]; int64_t ini_size;
+    snprintf(ini,sizeof(ini),"%s/AddOn/addon_config.ini",m->path);
+    if ((p->addons=is_file(ini,&ini_size))) { lt.out=&out; if (!setjmp(out)) adds=addon_room(m->path,tag); lt_free(); }
+    p->rank=m->rank; p->total=align_up(size+adds+LATER_ROOM); p->later=host ? copy_string(host) : NULL; p->home=copy_string(m->path);
+    if (p->total>LATER_MOST) p->total=LATER_MOST; /* what is left out may make it fit */
     snprintf(p->from,sizeof(p->from),"%s",tag); snprintf(p->name,sizeof(p->name),"%s",m->name);
-    if (!p->later || !p->home) { free_pack(p); p=NULL; }
+    if ((host && !p->later) || !p->home) { free_pack(p); p=NULL; }
     return p;
 }
-/* The number of the later game's own stadium that a folder without a model adds to (Football Life's stadiums/common hold
- * little more than a menu picture): from that game's stadium lists, "team, 011, name, common/Folder", else from the picture. */
-static int extra_tag(const Mod *m,const char *game,char tag[8]) {
-    char path[2300], line[1024]; int found=0;
-    snprintf(path,sizeof(path),"%s/SiderAddons/content/stadiums",game);
-    DIR *d=opendir(path);
-    for (struct dirent *e;d && !found && (e=readdir(d));) {
-        const char *map=strstr(e->d_name,"map_");
-        if (!map || !ends(e->d_name,".txt")) continue;
-        snprintf(path,sizeof(path),"%s/SiderAddons/content/stadiums/%s",game,e->d_name);
-        FILE *f=fopen(path,"r");
-        while (f && !found && fgets(line,sizeof(line),f)) {
-            char *cell[4]={line,NULL,NULL,NULL}; int n=1; line[strcspn(line,"#\r\n")]=0;
-            for (char *c=line;n<4 && (c=strchr(c,','));) { *c++=0; cell[n++]=c; }
-            if (n<4) continue;
-            cell[3][strcspn(cell[3],",")]=0; char *folder=cell[3]+strspn(cell[3]," \t"); size_t len=strlen(folder);
-            while (len && (folder[len-1]==' ' || folder[len-1]=='\t')) folder[--len]=0;
-            const int id=atoi(cell[1]);
-            if (id<1 || id>999 || !starts(folder,"common") || (folder[6]!='\\' && folder[6]!='/') || ci_cmp(folder+7,m->name)) continue;
-            snprintf(tag,8,"st%03d",id); found=1;
-        }
-        if (f) fclose(f);
-    }
-    if (d) closedir(d);
-    if (found) return 1;
-    snprintf(path,sizeof(path),"%s/common/render/thumbnail/stadium",m->path);
-    if (!(d=opendir(path))) return 0;
-    for (struct dirent *e;(e=readdir(d));) {
-        if (!stadium_tag_at(e->d_name) || e->d_name[5]!='.') continue;
-        char t[8]; snprintf(t,sizeof(t),"%.5s",e->d_name); lowercase(t);
-        if (found && strcmp(t,tag)) { found=0; break; }
-        memcpy(tag,t,sizeof(t)); found=1;
-    }
-    closedir(d);
-    return found;
-}
-static Pack *later_extra(const Mod *m) {
-    const char *game=later_game(); char tag[8], data[1200], host[2300]=""; int64_t at=0, size=0;
-    if (!game || !extra_tag(m,game,tag)) return NULL;
-    snprintf(data,sizeof(data),"%s/Data",game);
-    DIR *d=opendir(data); jmp_buf out;
-    for (struct dirent *e;d && !*host && (e=readdir(d));) {
-        char path[2300];
-        if ((!starts(e->d_name,"dt30") && !starts(e->d_name,"dt19")) || !ends(e->d_name,".cpk")) continue;
-        snprintf(path,sizeof(path),"%s/%s",data,e->d_name);
-        lt.out=&out;
-        if (!setjmp(out)) {
-            Cpk c; const CpkFile *f=cpk_open(&c,path,0) ? cpk_get(&c,lt_text("asset/model/bg/%s.cpk",tag)) : NULL;
-            if (f) { at=f->off; size=f->size; memcpy(host,path,sizeof(host)); }
-        }
-        lt_free();
-    }
-    if (d) closedir(d);
-    if (!*host || !later_archive(host,at,tag)) return NULL;
-    return later_new(m,tag,host,at,size);
-}
-/* A mod in "stadiums" that is a later game's archive as it is (Asset/model/bg/stNNN.cpk), or that only adds to a stadium
- * the installed later game has. The id is given later. */
-static Pack *later_pack(const Mod *m) {
+/* A mod in "stadiums" made for a later game: its files as they are in the folder, or the game's own archive of it
+ * (Asset/model/bg/stNNN.cpk). Everything comes from the mod; no other game has to be installed. The id is given later. */
+static Pack *later_pack(const Mod *m,const Pack *found) {
     if (ci_cmp(m->category,"stadiums")) return NULL;
     char bg[2100]; snprintf(bg,sizeof(bg),"%s/Asset/model/bg",m->path);
-    DIR *d=opendir(bg); Pack *p=NULL; int model=0;
+    if (found) {
+        char model[2200]; snprintf(model,sizeof(model),"%s/%s",bg,found->tag);
+        return is_later_pack(found,m->path) ? later_new(m,found->tag,NULL,folder_size(model)) : NULL;
+    }
+    DIR *d=opendir(bg); Pack *p=NULL;
     for (struct dirent *e;d && !p && (e=readdir(d));) {
-        if (!stadium_tag_at(e->d_name)) continue;
-        model=1; /* a stadium of its own, in whatever form */
-        if (strlen(e->d_name)!=9 || ci_cmp(e->d_name+5,".cpk")) continue;
+        if (!stadium_tag_at(e->d_name) || strlen(e->d_name)!=9 || ci_cmp(e->d_name+5,".cpk")) continue;
         char path[2300], tag[8]; snprintf(path,sizeof(path),"%s/%s",bg,e->d_name); snprintf(tag,sizeof(tag),"%.5s",e->d_name); lowercase(tag);
         int64_t size=0;
-        if (later_archive(path,0,tag) && is_file(path,&size)) p=later_new(m,tag,path,0,size);
+        if (later_archive(path,tag) && is_file(path,&size)) p=later_new(m,tag,path,size);
     }
     if (d) closedir(d);
-    return p || model ? p : later_extra(m);
+    return p;
 }
 /* Stadiums keep their id in the player's saves: Sidest/_maps/stadium-ids.txt remembers it. New ones come from this
  * list: first those up to 50 that this game has no file or scene row for (its stadium lists end at 50, and st061 got the
@@ -1034,45 +952,31 @@ static int later_id(Pack *p,const char *dir,unsigned char taken[256]) {
     taken[id]=1; p->id=id; snprintf(p->tag,sizeof(p->tag),"st%03d",id);
     return 0;
 }
-/* One file with the stadium's id in its path: the mod's own, else the later game's, from its archive `cpk`. */
-static int later_file(Collect *c,const Pack *p,const char *form,const char *cpk) {
-    char mine[96], theirs[96], path[2200]; int64_t size; jmp_buf out; volatile int bad=0;
+/* One file with the stadium's id in its path. */
+static int later_file(Collect *c,const Pack *p,const char *form) {
+    char mine[96], theirs[96], path[2200]; int64_t size;
     snprintf(mine,sizeof(mine),form,p->tag); snprintf(theirs,sizeof(theirs),form,p->from);
     snprintf(path,sizeof(path),"%s/%s",p->home,theirs);
-    if (is_file(path,&size)) return add_override(c,mine,path,size,p->rank,p->id);
-    const char *game=later_game();
-    if (!game) return 0;
-    lt.out=&out;
-    if (!setjmp(out)) {
-        Cpk a; const CpkFile *f;
-        if (cpk_open(&a,lt_text("%s/Data/%s",game,cpk),0) && (f=cpk_get(&a,theirs))) {
-            bad=add_override(c,mine,a.host,f->size,p->rank,p->id);
-            if (!bad) c->items[c->count-1].at=f->off;
-        }
-    }
-    lt_free();
-    return bad;
+    return is_file(path,&size) ? add_override(c,mine,path,size,p->rank,p->id) : 0;
 }
 /* What a later stadium has outside its archive in this game's data archive: the picture for the menu, and the shape of
  * the stands for the ball (without it another stadium's is borrowed). */
 static int later_loose(Collect *c,const Pack *p) {
-    return later_file(c,p,"common/render/thumbnail/stadium/%s.dds","dt15_x64.cpk") || later_file(c,p,"common/render/model/bg/hit/stadium/%s/hit_stand.geom","dt15_x64.cpk") ? -1 : 0;
+    return later_file(c,p,"common/render/thumbnail/stadium/%s.dds") || later_file(c,p,"common/render/model/bg/hit/stadium/%s/hit_stand.geom") ? -1 : 0;
 }
-/* Its opening, walk-out, tunnel and other scenes. Without them, or without the later game, this game's default ones play. */
-static void later_scenes(Collect *c,const Pack *p) {
-    const char *game=later_game(); jmp_buf out; const size_t before=c->count; static Demo d;
-    if (!game) return;
+/* Its opening, walk-out, tunnel and other scenes. For those it does not bring, this game's default ones play. */
+static void later_scenes(Collect *c,Pack *p) {
+    jmp_buf out; const size_t before=c->count; static Demo d;
     memset(&d,0,sizeof(d)); d.p=p; lt.out=&out;
-    if (!setjmp(out)) demo_all(&d,c,game_dir,game);
+    if (!setjmp(out)) p->shares=demo_all(&d,c,game_dir,p->home);
     else { drop_items(c,before); printf("Sidest: %s: the default scenes play: %s\n",p->name,lt.why); }
     lt_free();
 }
 static void later_presets(Collect *c,const Pack *p) {
-    const char *game=later_game(); jmp_buf out; const size_t before=c->count;
-    if (!game) return;
+    jmp_buf out; const size_t before=c->count;
     lt.out=&out;
-    if (!setjmp(out)) presets_add(c,p,game_dir,game);
-    else { drop_items(c,before); printf("Sidest: the later game's material presets were not added: %s\n",lt.why); }
+    if (!setjmp(out)) presets_add(c,p,game_dir);
+    else { drop_items(c,before); printf("Sidest: the later games' material presets were not added: %s\n",lt.why); }
     lt_free();
 }
 static int later_push(Pack *p,const char *path,LaterFile *f) {
@@ -1093,9 +997,27 @@ static int later_push(Pack *p,const char *path,LaterFile *f) {
 }
 /* Fills the pack's archive: the stadium translated, or, when that fails, this game's st001 under its id, since a
  * match in a stadium without files crashes. */
+int (*sidest_match)(SidestMatch *match);
+/* The match for the choice of add-ons; one by day in summer without a competition when it is not known. */
+static LaterMatch match_now(void) {
+    SidestMatch now={-1,0,0,0,0}; LaterMatch m;
+    if (!sidest_match || !sidest_match(&now)) now=(SidestMatch){-1,0,0,0,0};
+    m=(LaterMatch){now.competition,now.final,now.night,now.rain,now.winter,0};
+    if (m.competition<=0 || m.competition>=0x7fff) m.competition=65535; /* an exhibition match, as Football Life numbers it */
+    else if (m.competition>=200 && m.competition%200<16) m.competition/=200; /* a stage: this game counts competition * 200 + stage */
+    return m;
+}
+/* The choice of add-ons for the match being set up, as a number. */
+static uint64_t addons_now(const Pack *p) {
+    jmp_buf out; volatile uint64_t mark=0; const LaterMatch m=match_now(); Cpk c;
+    lt.out=&out;
+    if (!setjmp(out)) mark=folder_match(&c,p->home,p->from,&m);
+    lt_free();
+    return mark;
+}
 static int later_fill(Pack *p,int plain) {
-    static Later l; jmp_buf out; const int64_t room=p->total;
-    const LaterStadium s={p->home,p->later,p->from,p->tag,game_dir,later_game(),p->later_at};
+    static Later l; jmp_buf out; const int64_t room=p->total; const LaterMatch match=match_now();
+    const LaterStadium s={p->home,p->later,p->from,p->tag,game_dir,&match};
     free_files(p);
     lt.out=&out;
     if (setjmp(out)) { printf("Sidest: %s: %s\n",p->name,lt.why); lt_free(); p->total=room; return -1; }
@@ -1111,18 +1033,39 @@ static int later_fill(Pack *p,int plain) {
 }
 /* One stadium at a time is kept: a match uses one, and its packages take some 100 MB. */
 static volatile int later_lock;
-static void later_hold(Pack *p) {
-    while (__atomic_exchange_n(&later_lock,1,__ATOMIC_ACQUIRE)) let_others_run();
-    if (later_kept==p) return;
+static void later_drop(void) {
     if (later_kept) { free_files(later_kept); free(later_kept->head); later_kept->head=NULL; later_kept->head_len=0; }
+    later_kept=NULL;
+}
+static void later_hold(Pack *p,int start) {
+    while (__atomic_exchange_n(&later_lock,1,__ATOMIC_ACQUIRE)) let_others_run();
+    if (start && p->addons) {
+        const uint64_t mark=addons_now(p);
+        if (mark!=p->chosen) {
+            const LaterMatch m=match_now(); p->chosen=mark; if (later_kept==p) later_drop(); if (p->state<0) p->state=0;
+            printf("Sidest: %s: add-ons for competition %d%s, %s, %s, %s\n",p->name,m.competition,m.final ? " (final)" : "",m.winter ? "winter" : "summer",m.night ? "night" : "day",m.rain ? "rain" : "fine");
+        }
+    }
+    if (later_kept==p) return;
+    later_drop();
     later_kept=p;
     if (p->state>=0) p->state=later_fill(p,0) ? -1 : 1;
     if (p->state<0) { printf("Sidest: %s cannot be shown: this game's first stadium takes its place\n",p->name); if (later_fill(p,1)) { free_files(p); free(p->head); p->head=NULL; p->head_len=0; } }
 }
+int sidest_stadium_addons(void) { for (size_t i=0;i<pack_total;++i) if (packs[i]->addons) return 1; return 0; }
+int sidest_stadium_changed(int id) {
+    for (size_t i=0;i<pack_total;++i) if (packs[i]->id==id && packs[i]->addons) {
+        while (__atomic_exchange_n(&later_lock,1,__ATOMIC_ACQUIRE)) let_others_run();
+        const int changed=addons_now(packs[i])!=packs[i]->chosen;
+        __atomic_store_n(&later_lock,0,__ATOMIC_RELEASE);
+        return changed;
+    }
+    return 0;
+}
 static void synth_read_files(Pack *p,unsigned char *out,uint64_t n,int64_t off);
 static void synth_read(Pack *p,unsigned char *out,uint64_t n,int64_t off) {
-    if (!p->later) { synth_read_files(p,out,n,off); return; }
-    later_hold(p);
+    if (!p->home) { synth_read_files(p,out,n,off); return; }
+    later_hold(p,off==0); /* the game reads an archive from its start, once for each time it loads the stadium */
     synth_read_files(p,out,n,off);
     __atomic_store_n(&later_lock,0,__ATOMIC_RELEASE);
 }
@@ -1502,13 +1445,15 @@ static unsigned char *later_rows(const unsigned char *raw,size_t len,const char 
     if (!bad) memcpy(rows,t.rows,count*sizeof(*rows));
     for (size_t k=0;!bad && k<pack_total;++k) {
         const Pack *p=packs[k]; const int from=atoi(p->from+2); int has=0; uint32_t n=0, mine=0;
-        if (!p->later) continue;
+        if (!p->home) continue;
         for (uint32_t i=0;i<t.count;++i) { has|=row_for(&t.rows[i],from); mine+=(uint32_t)row_for(&t.rows[i],p->id); }
         SceneRow *more=mine ? NULL : malloc(2*(size_t)count*sizeof(*more));
         if (mine) continue; /* the game's own table has this id */
         if (!more) { bad=1; break; }
         for (uint32_t i=0;i<count && !bad;++i) {
-            SceneRow q; int around=0; const int copied=has && row_for(&rows[i],from), open=!has && row_for(&rows[i],0), aerial=from!=2 && row_for(&rows[i],2);
+            SceneRow q; int around=0; int listed=0;
+            for (uint32_t j=0;has && j<t.count && !listed;++j) listed=row_for(&t.rows[j],from) && same_conditions(&t.rows[j],&rows[i]);
+            const int copied=has && row_for(&rows[i],from), open=(has ? p->shares && !listed : 1) && row_for(&rows[i],0), aerial=from!=2 && row_for(&rows[i],2);
             more[n++]=rows[i];
             if (!copied && !open && !aerial) continue;
             const int own=own_row(p,moment,&rows[i],&q,&names,&around);
@@ -1633,7 +1578,7 @@ static Override *generated_for(SidestView *v,const char *key,const Override *mod
     char moment[16];
     if (scene_moment(key,moment)) {
         size_t len=0,out_len=0, with=0, later=0; const int entrance=!strcmp(key,SCENE_TABLE);
-        for (size_t k=0;k<pack_total;++k) { with+=entrance && packs[k]->scenes; later+=packs[k]->later!=NULL; }
+        for (size_t k=0;k<pack_total;++k) { with+=entrance && packs[k]->scenes; later+=packs[k]->home!=NULL; }
         unsigned char *orig=!with && !later ? NULL : mod ? read_host(mod->host,&len) : entry_bytes(t,r,csize,cext,coff,fd,base,&len);
         unsigned char *out=orig && with ? merge_scenes(orig,len,&out_len) : NULL;
         if (orig && later) {

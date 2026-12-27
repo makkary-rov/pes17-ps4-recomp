@@ -9,6 +9,7 @@
 #include "runtime_patch.h"
 #include "title/cusa04957_scene_blocks.h"
 #include "title/cusa04957_stadium_block.h"
+#include "title/cusa04957_stadium_match.h"
 #include "runtime_trace.h"
 
 static void hex(const uint8_t d[32], char out[65]) {
@@ -211,7 +212,75 @@ static void test_stadium_block(void) {
     free(image); free(before);
 }
 
+static uint8_t *executable(size_t size) {
+#ifdef _WIN32
+    return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#else
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#endif
+}
+
+/* P-008: the match is read from the setup, and the loaded stadium is closed and read again only when its add-ons change. */
+static int stadium_changed, stadium_asked;
+int sidest_stadium_changed(int id) { stadium_asked = id; return stadium_changed; }
+static char stadium_calls[64];
+static ABI void stadium_load_stub(uint8_t *self, uint32_t id) {
+    uint32_t loaded;
+    memcpy(&loaded, self + 8, 4);
+    strcat(stadium_calls, loaded == id ? "s" : loaded == PES_STADIUM_NONE ? "L" : "o");
+    memcpy(self + 8, &id, 4);
+}
+static ABI void *stadium_archives_stub(void) { return stadium_calls; }
+static ABI void stadium_name_stub(pes_string *out, uint32_t id) { assert(id == 37); out->text.at = "path"; out->size = 24; out->room = 31; strcat(stadium_calls, "n"); }
+static ABI void stadium_close_stub(void *archives, const pes_string *path) { assert(archives == stadium_calls && path->size == 24); strcat(stadium_calls, "c"); }
+static ABI void stadium_release_stub(const uint32_t *kind, void *text) { assert(*kind == 2 && !strcmp(text, "path")); strcat(stadium_calls, "f"); }
+static void stadium_stub(uint8_t *at, const void *to) {
+    const uint64_t host = (uint64_t)(uintptr_t)to;
+    at[0] = 0x48; at[1] = 0xB8; memcpy(at + 2, &host, 8); at[10] = 0xFF; at[11] = 0xE0;
+}
+static void test_stadium_match(void) {
+    static const uint8_t prologue[13] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    static const uint8_t undo[10] = {0x5B, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0x5D};
+    enum { STATE_AT = 0x4a9ac80, SETUP = 0x52740 };
+    const size_t size = STATE_AT + 16;
+    uint8_t *image = executable(size), *jump = executable(4096), *data = calloc(1, SETUP + 0x100), *state = calloc(1, 0x100);
+    assert(image && jump && data && state);
+    SidestMatch m;
+    assert(!pes_match_setup(&m) && !pes_stadium_match_apply(image, size, jump) && !image[0x1573a10] && !pes_match_setup(&m)); /* another build */
+    memcpy(image + 0x1573a10, prologue, 13); memcpy(image + 0x1573a1d, undo, 10);
+    stadium_stub(image + 0x1573a27, (const void *)(uintptr_t)stadium_load_stub);
+    stadium_stub(image + 0x1571d30, (const void *)(uintptr_t)stadium_archives_stub);
+    stadium_stub(image + 0x1573b40, (const void *)(uintptr_t)stadium_name_stub);
+    stadium_stub(image + 0x1572030, (const void *)(uintptr_t)stadium_close_stub);
+    stadium_stub(image + 0x02b79e0, (const void *)(uintptr_t)stadium_release_stub);
+    assert(pes_stadium_match_apply(image, size, jump) && !pes_match_setup(&m));
+    uint64_t pointer = (uint64_t)(uintptr_t)state;
+    memcpy(image + STATE_AT, &pointer, 8);
+    pointer = (uint64_t)(uintptr_t)data; memcpy(state + 0x58, &pointer, 8);
+    uint8_t *setup = data + SETUP;
+    setup[2] = 2; setup[8] = 0x35; setup[0x64] = 37; setup[0x68] = 1; setup[0x70] = 1; setup[0x30] = 2; /* the menu's "random" is not looked at */
+    assert(pes_match_setup(&m) && m.competition == 2 && m.final && m.night && !m.rain && m.winter);
+    setup[8] = 0; setup[0x68] = 0; setup[0x6c] = 1; setup[0x70] = 0;
+    assert(pes_match_setup(&m) && !m.final && !m.night && m.rain && !m.winter);
+    uint8_t self[32] = {0};
+    pes_stadium_load_fn load;
+    const uint8_t *entry = image + 0x1573a10;
+    memcpy(&load, &entry, sizeof(entry));
+    uint32_t loaded = PES_STADIUM_NONE;
+    memcpy(self + 8, &loaded, 4); stadium_changed = 1;
+    load(self, 37); assert(!strcmp(stadium_calls, "L"));                      /* the first match */
+    stadium_calls[0] = 0; stadium_changed = 0; load(self, 37);
+    assert(!strcmp(stadium_calls, "s") && stadium_asked == 37);               /* the same again: kept */
+    stadium_calls[0] = 0; stadium_changed = 1; load(self, 37);
+    assert(!strcmp(stadium_calls, "ncfL"));                                   /* closed, then read again */
+    stadium_calls[0] = 0; load(self, 5); assert(!strcmp(stadium_calls, "o")); /* another stadium: the game's own way */
+    pes_match_image = NULL;
+    free(data); free(state);
+}
+
 int main(void) {
+    test_stadium_match();
     test_sha256();
     test_patch();
     test_stadium_block();

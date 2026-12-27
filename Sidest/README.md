@@ -51,10 +51,9 @@ Rules:
 
 ## Stadiums of later games, as they are
 
-A stadium made for Football Life or PES 2021 also works as its original archive, without conversion: put it unchanged at
-`Sidest\stadiums\<name>\Asset\model\bg\stNNN.cpk`. It is added beside the game's own stadiums and is translated
-while the match loads. With Football Life or PES 2021 installed it also gets its own opening, walk-out, tunnel, goal
-cameras and stand shapes from there; without it the default ones are used.
+Stadiums made for Football Life or PES 2021 need no conversion and no installed Football Life: put the unpacked folder at
+`Sidest\stadiums\<name>` and the game translates it while it runs, with its own opening, walk-out, tunnel and `AddOn`
+folder where it has them. See [stadiums](stadiums/README.md).
 
 ## Categories
 

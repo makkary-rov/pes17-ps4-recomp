@@ -198,6 +198,7 @@ static void test_play_only(void) {
         assert((int)whole(&s.e[0],"kind")==want[i] && !prop(&s.e[0],code("demoGroup")) && !memcmp(in.p,keep.p,in.n));
     }
 }
+static void folder_open(Cpk *c,const char *dir) { folder_match(c,dir,"",NULL); }
 static void pk_put(Pk *k,const char *name,Span d) {
     PkFile *f=lt_get((k->n+2)*sizeof(*f)); memcpy(f,k->f,k->n*sizeof(*f)); f[k->n]=(PkFile){lt_text("%s",name),d}; k->f=f; ++k->n;
 }
@@ -417,12 +418,6 @@ static void test_fewer_lamps(void) {
     for (int j=0;j<2;++j) { const Fox s=fox_read(f[j].d); for (size_t i=0;i<s.n;++i) if (s.e[i].cls!=code("DataSet")) { ++left; const double v=number(&s.e[i],"lumen",0); if (v<least) least=v; } }
     assert(left==MOST_LAMPS && least==400-MOST_LAMPS);
 }
-static void test_presets(void) {
-    Span here={lt_get(8192),8192}, later={lt_get(8192),8192}; memset(here.p,0,8192); for (uint64_t i=0;i<256;++i) wf(here,32*i,1);
-    memcpy(later.p,here.p,8192); assert(!presets_filled(here,later).p);
-    wf(here,32*2+4,5); wf(later,32*2+4,6); wf(later,32*66+28,0.298); /* 2 is in use here, 66 is not */
-    const Span out=presets_filled(here,later); assert(rf(out,32*2+4)==5 && !memcmp(out.p+32*66,later.p+32*66,32) && !memcmp(out.p+32*67,here.p+32*67,32));
-}
 /* The aerial opening's light: this game's scene for it with the stadium's own lamps; not for one this game lights itself. */
 static void test_aerial_light(void) {
     char root[512], path[700]; assert(!make_root(root,sizeof root)); static Demo d; static Collect c; static Pack p; static Pack other;
@@ -444,9 +439,6 @@ static void test_aerial_light(void) {
     drop_items(&c,0); d.p=&other; assert(!try_lights(&d,&c,NULL) && !c.count);
     free(c.items); memset(&c,0,sizeof(c)); rm_tree(root);
 }
-/* a day opening among what the later game's fans bring is found by the light it names, under another stadium's names; a
- * folder with surroundings of its own, or whose scene shows another stadium's, is not taken */
-static void fan_put(const char *root,const char *club,const char *file,Span d) { char path[1024]; snprintf(path,sizeof(path),"%s/" FAN_FOLDER "/Land/%s/common/demo/%s",root,club,file); make_dirs(path); write_file(path,d.p,d.n); }
 /* a dark shell that glows under glass is white by day, the glass with it, and nothing glows; other lamps are weak then */
 static void test_day_shell(void) {
     uint8_t dark[32]; for (int i=0;i<4;++i) { ftex_put16(dark+8*i,grey16(i<2 ? 40 : 90)); ftex_put16(dark+8*i+2,grey16(i<2 ? 24 : 74)); ftex_put32(dark+8*i+4,0x12345678); }
@@ -493,29 +485,21 @@ static void test_day_scene(void) {
 static Span fan_scene(const char *light) {
     Span s={lt_get(156),156}; memset(s.p,0,156); memcpy(s.p+2,light,strlen(light)); const Track t={TRACK_PICTURE,s}; const Part a={"cpk_dat/a.fdc",tracks_write(&t,1)}; return parts_write(&a,1);
 }
+/* an opening by day that brings no light gets this game's; one with a light of its own keeps it */
 static void test_day_opening(void) {
     char root[512], path[700]; assert(!make_root(root,sizeof root)); static Demo d; static Collect c; static Pack p; memset(&d,0,sizeof(d)); snprintf(p.name,sizeof(p.name),"x"); snprintf(p.from,sizeof(p.from),"st011"); snprintf(p.tag,sizeof(p.tag),"st033"); d.p=&p;
     Span like={lt_get(164),164}; memset(like.p,0,164); memcpy(like.p+4,"cpk_dat/common/demo/fixdemoobj/st002_bg/light_config_df.xml",59); const Track t={TRACK_PICTURE,like}; const Part a={"cpk_dat/a.fdc",tracks_write(&t,1)}; const Span fa=parts_write(&a,1);
-    Pk k={0}; Grow g={0}; const FxProp lumen[1]={{"lumen",8,{bits(5),0}}}; fx_ent(&g,"SpotLight",9,lumen,1); PkFile f={lt_text("/Assets/st011_bg/light.fox2"),fx_scene(&g,1)}; k.f=&f; k.n=1; memcpy(k.head,"foxfpkd",7); const Span pk=pk_write(&k);
-    const Span ours=fan_scene("cpk_dat/common/demo/fixdemoobj/st011_bg/light_config_df.xml"), others=fan_scene("cpk_dat/common/demo/fixdemoobj/st004_bg/light_config_df.xml"), text=text_of("the camera of the fans"), flight=text_of("the camera of the later game");
-    const Span night=fan_scene("cpk_dat/common/demo/fixdemoobj/st011_bg/light_config_nf.xml"); /* its archive has the opening at night */
-    const FxEntry e[2]={{CUTS,"ent_001_aerial_st002_env_df.fdc",fa.p,fa.n},{CUTS,"ent_001_aerial_st002_env_nf.fdc",fa.p,fa.n}}, q[4]={{CUTS,"ent_001_aerial_st011_cam_nf.fdc",flight.p,flight.n},{CUTS,"ent_001_aerial_st011_env_nf.fdc",night.p,night.n},{LAMPS,"light_config_nf.fpk",pk.p,pk.n},{LAMPS,"light_config_nf.fpkd",pk.p,pk.n}};
-    snprintf(path,sizeof(path),"%s/here.cpk",root); fx_build_entries(path,e,2); assert(cpk_open(&d.here,lt_text("%s",path),0));
-    snprintf(path,sizeof(path),"%s/later.cpk",root); fx_build_entries(path,q,4); assert(cpk_open(&d.later[0],lt_text("%s",path),0)); d.laters=1;
-    static const char *const club[3]={"A town","B town","C town/Cup"}; /* its own surroundings; another stadium's scenes; the one */
-    #define FAN_CUT "fixdemo/ent/cut_data/"
-    #define FAN_LAMPS "fixdemoobj/st011_bg/#Win/"
-    assert(!try_day(&d,&c,root) && !has_day(&d));
-    for (int i=0;i<3;++i) {
-        fan_put(root,club[i],FAN_LAMPS "light_config_df.fpk",pk); fan_put(root,club[i],FAN_LAMPS "light_config_df.fpkd",pk); if (!i) fan_put(root,club[i],FAN_LAMPS "st011_bg_all.fpk",pk);
-        fan_put(root,club[i],FAN_CUT "ent_001_aerial_st002_env_df.fdc",ours); fan_put(root,club[i],FAN_CUT "ent_obj_stadiumbg_st002_df.fdc",i==1 ? others : ours); fan_put(root,club[i],FAN_CUT "ent_001_aerial_st002_cam_df.fdc",text);
-        if (!i) assert(!try_day(&d,&c,root) && !c.count && d.laters==1);
-        if (i==1) { assert(!try_day(&d,&c,root) && !c.count && d.laters==1); snprintf(path,sizeof(path),"%s/" FAN_FOLDER "/Land/%s",root,club[1]); rm_tree(path); }
+    const Span ours=fan_scene("cpk_dat/common/demo/fixdemoobj/st011_bg/light_config_df.xml"); const FxEntry e[1]={{CUTS,"ent_001_aerial_st002_env_df.fdc",fa.p,fa.n}};
+    snprintf(path,sizeof(path),"%s/here.cpk",root); fx_build_entries(path,e,1); assert(cpk_open(&d.here,lt_text("%s",path),0)); d.laters=1;
+    static const char *const file[3]={"cam","","env"};
+    for (int i=0;i<4;++i) { /* nothing, cameras only, what it shows too, a light too */
+        folder_open(&d.later[0],lt_text("%s/mod",root)); assert(d.later[0].n==(size_t)i);
+        assert(try_day(&d,&c,NULL)==(i==2) && c.count==(i==2));
+        if (i==2) { size_t n; const Part *part=parts_read((Span){c.items[0].mem,(size_t)c.items[0].size},&n); assert(ends(c.items[0].key,"/ent_001_aerial_st033_env_df.fdc") && ends(part[0].name,"/ent_001_aerial_st033_env_df.fdc") && !strcmp((char *)tracks_read(part[0].d,&n)->d.p+4,"cpk_dat/common/demo/fixdemoobj/st002_bg/light_config_df.xml")); }
+        drop_items(&c,0); if (i==3) break;
+        snprintf(path,sizeof(path),*file[i] ? "%s/mod/" CUTS "/ent_001_aerial_st011_%s_df.fdc" : "%s/mod/" CUTS "/ent_obj_stadiumbg_st011_df.fdc%s",root,file[i]); make_dirs(path); write_file(path,ours.p,ours.n);
     }
-    assert(try_day(&d,&c,root) && c.count==1 && d.laters==3 && has_day(&d)); assert(ends(c.items[0].key,"/ent_001_aerial_st033_env_df.fdc")); /* no light of the fans */
-    size_t n; const Part *part=parts_read((Span){c.items[0].mem,(size_t)c.items[0].size},&n); assert(ends(part[0].name,"/ent_001_aerial_st033_env_df.fdc") && !strcmp((char *)tracks_read(part[0].d,&n)->d.p+4,"cpk_dat/common/demo/fixdemoobj/st002_bg/light_config_df.xml"));
-    assert(same(demo_find(&d,"common/demo/" FAN_CUT "ent_001_aerial_st011_cam_df.fdc"),"the camera of the later game"));
-    drop_items(&c,0); free(c.items); memset(&c,0,sizeof(c)); rm_tree(root);
+    free(c.items); memset(&c,0,sizeof(c)); rm_tree(root);
 }
 static void test_scene_room(void) { /* a package and the things in all its scenes */
     Grow g={0}; const FxProp name[1]={{"name",11,{5,0}}}; for (int i=1;i<4;++i) fx_ent(&g,"Locator",(uint64_t)i,name,1);
@@ -562,17 +546,11 @@ static void put_archive(const char *root,const char *mod,int version) {
 }
 static void test_pack(void) {
     char root[512], path[630]; assert(!make_root(root,sizeof root));
-#ifdef _WIN32
-    _putenv("PES_LATER_GAME=");      /* not the one that may be installed */
-    _putenv_s("PES_LATER_GAME"," ");
-#else
-    setenv("PES_LATER_GAME","",1);
-#endif
     put_archive(root,"Ground",3); put_archive(root,"Old",2);
     put_mod(root,"stadiums/Ground/common/render/thumbnail/stadium/st002.dds","PICTURE");
     sidest_game_folder("nowhere");
     assert(sidest_configure(root)>=0 && pack_total==1); /* an archive made for this game is a plain replacement, not this */
-    Pack *p=packs[0]; assert(p->id==37 && !strcmp(p->tag,"st037") && !strcmp(p->from,"st002") && p->later);
+    Pack *p=packs[0]; assert(p->id==37 && !strcmp(p->tag,"st037") && !strcmp(p->from,"st002") && p->later && p->home);
     const Override *o=find_override("common/render/thumbnail/stadium/st037.dds"); assert(o && o->size==7);
     assert(!find_override("asset/model/bg/st002.cpk")); /* the game's own stadium stays */
     int64_t size; snprintf(path,sizeof(path),"%s/stadiums/Ground/Asset/model/bg/st002.cpk",root); assert(is_file(path,&size));
@@ -601,32 +579,191 @@ static void test_pack(void) {
     assert(sidest_configure(root)>=0 && !is_file(path,&size)); /* a new start begins a new list */
     sidest_configure(""); rm_tree(root);
 }
-/* A folder with a menu picture only: the stadium comes out of the later game's archive, by its lists or by the picture. */
-static void test_extra(void) {
-    char root[512], path[1300], game[640]; assert(!make_root(root,sizeof root)); snprintf(game,sizeof(game),"%s/_later",root);
-    put_archive(root,"_x",3); snprintf(path,sizeof(path),"%s/stadiums/_x/Asset/model/bg/st002.cpk",root); int64_t size; assert(is_file(path,&size));
-    uint8_t *inner=malloc((size_t)size); FILE *f=fopen(path,"rb"); assert(f && fread(inner,1,(size_t)size,f)==(size_t)size); fclose(f);
-    const FxEntry e[1]={{"asset/model/bg","st002.cpk",inner,(size_t)size}}; snprintf(path,sizeof(path),"%s/Data/dt30_g4.cpk",game); make_dirs(path); fx_build_entries(path,e,1); free(inner);
-    put_mod(root,"_later/SiderAddons/content/stadiums/map_teams.txt","9,\t002,\tBig Ground, common\\Listed Ground\t\t# a team\n");
-    put_mod(root,"stadiums/Listed Ground/readme.txt","x"); put_mod(root,"stadiums/Pictured/common/render/thumbnail/stadium/st002.dds","P");
-    put_mod(root,"stadiums/Other/common/render/thumbnail/stadium/st003.dds","P"); put_mod(root,"stadiums/Old kind/Asset/model/bg/st002/a.model","M"); put_mod(root,"stadiums/Old kind/common/render/thumbnail/stadium/st002.dds","P");
-#ifdef _WIN32
-    _putenv_s("PES_LATER_GAME",game);
-#else
-    setenv("PES_LATER_GAME",game,1);
-#endif
-    assert(sidest_configure(root)>=0 && pack_total==2); /* not the stadium that game lacks, nor a pack in another format */
-    for (size_t i=0;i<2;++i) assert(!strcmp(packs[i]->from,"st002") && packs[i]->later_at>0 && strstr(packs[i]->later,"dt30_g4.cpk") && packs[i]->total>=size+LATER_ROOM);
-    assert(!strcmp(packs[0]->name,"Listed Ground") && !strcmp(packs[1]->name,"Pictured"));
-    sidest_configure(""); rm_tree(root);
+/* An unpacked mod made for a later game: its folder is all there is, nothing of it is converted or needs that game. */
+static void test_folder(void) {
+    char root[512], path[1300]; assert(!make_root(root,sizeof root));
+    for (int i=0;i<2;++i) { /* one for a later game, one for this */
+        const Span s=scene_of(i ? 2 : 3); const char *name=i ? "Same game" : "Unpacked";
+        snprintf(path,sizeof(path),"%s/stadiums/%s/Asset/model/bg/st00%d/#Win/st00%d.fpkd",root,name,i+2,i+2); make_dirs(path);
+        FILE *f=fopen(path,"wb"); assert(f && fwrite(s.p,1,s.n,f)==s.n); fclose(f);
+        snprintf(path,sizeof(path),"stadiums/%s/Asset/model/bg/st00%d/#Win/st00%d.fpk",name,i+2,i+2); put_mod(root,path,"MODEL");
+    }
+    put_mod(root,"stadiums/Unpacked/common/render/thumbnail/stadium/st002.dds","P"); put_mod(root,"stadiums/Unpacked/AddOn/x/common/render/a.bin","A");
+    put_mod(root,"_converted/Unpacked/Asset/model/bg/st002/#Win/st002.fpk","OLD COPY"); /* of an earlier version: not used */
+    put_mod(root,"stadiums/Picture only/common/render/thumbnail/stadium/st004.dds","P"); /* no stadium */
+    sidest_game_folder("nowhere"); assert(sidest_configure(root)>=0 && pack_total==2);
+    const Pack *p=packs[!packs[0]->home]; assert(!strcmp(p->name,"Unpacked") && p->home && !p->later && p->id==37 && !strcmp(p->from,"st002") && p->total>LATER_ROOM);
+    assert(strstr(p->home,"/stadiums/Unpacked") && find_override("common/render/thumbnail/stadium/st037.dds") && !find_override("common/render/thumbnail/stadium/st002.dds"));
+    p=packs[packs[0]->home!=NULL]; assert(p->id==3 && !p->home);
+    /* its files are found as in an archive, whatever their case; not those of AddOn */
+    jmp_buf out; lt.out=&out; if (setjmp(out)) assert(0);
+    Cpk c; snprintf(path,sizeof(path),"%s/stadiums/Unpacked",root); folder_open(&c,path); assert(c.n==3);
+    const CpkFile *f=cpk_get(&c,"asset/MODEL/bg/st002/#win/st002.fpk"); assert(f); LaterFile x=cpk_file(&c,f); const Span got=load(&x); assert(got.n==5 && !memcmp(got.p,"MODEL",5));
+    lt_free(); sidest_configure(""); rm_tree(root);
+}
+/* The AddOn folder: which file is used in which match, as Football Life chooses. */
+static const char *picked(const Cpk *c,const char *path) {
+    const CpkFile *f=cpk_get(c,path); static char got[8][32]; static int turn; char *text=got[turn++%8];
+    if (!f) return "-";
+    LaterFile x=cpk_file(c,f); const Span s=load(&x); snprintf(text,32,"%.*s",(int)s.n,(char *)s.p); return text;
+}
+static Cpk for_match(const char *dir,LaterMatch m) { Cpk c; folder_match(&c,dir,"st009",&m); return c; }
+static void test_addons(void) {
+    char root[512], path[1300]; assert(!make_root(root,sizeof root)); snprintf(path,sizeof(path),"%s/stadiums/P",root);
+    #define ADD(rel) put_mod(root,"stadiums/P/AddOn/" rel
+    put_mod(root,"stadiums/P/AddOn/addon_config.ini","# add-ons\r\n10 = Late\r\n1 = Boards UCL \r\n2 = Turf\r\nx = Off\r\n3 = ../../Q\r\n");
+    put_mod(root,"stadiums/P/Asset/a.txt","own"); put_mod(root,"stadiums/P/Asset/own.txt","own");
+    ADD("Late/Global/Asset/A.txt"),"late"); ADD("Late/Global/Asset/late.txt"),"late"); ADD("Off/Global/Asset/off.txt"),"off");
+    ADD("Turf/Global/Asset/a.txt"),"global"); ADD("Turf/009/Any_Weather/Asset/a.txt"),"any"); ADD("Turf/009/Any_Weather/Rainy/Asset/a.txt"),"wet");
+    ADD("Late/009/Winter_Night/Asset/a.txt"),"winter night"); ADD("Late/009/Winter_Night/Fine/Asset/a.txt"),"clear winter night"); ADD("Turf/009/Summer_Day/Snowy/Asset/snow.txt"),"snow");
+    ADD("Turf/004/Any_Weather/Asset/a.txt"),"another stadium");
+    ADD("Boards UCL/Comp/2/Asset/board.txt"),"ucl"); ADD("Boards UCL/Comp/2/Asset/a.txt"),"ucl"); ADD("Boards UCL/Comp/2/Finals/Asset/board.txt"),"final"); ADD("Boards UCL/Comp/5/Asset/board.txt"),"uel"); ADD("Boards UCL/Comp/2/Team/101/Asset/team.txt"),"team");
+    ADD("Late/009/Summer_Day/Rainy/common/s_dr.fdc"),"rain"); ADD("Late/009/Summer_Night/common/s_nf.fdc"),"night"); ADD("Late/009/Summer_Night/common/s_df.fdc"),"wrong"); ADD("Late/009/Winter_Day/Fine/common/s_df.fdc"),"day");
+    ADD("Late/009/Summer_Night/common/walk.fdc"),"night walk"); ADD("Late/009/Summer_Night/common/only.fdc"),"night only"); put_mod(root,"stadiums/P/common/walk.fdc","own walk");
+    #undef ADD
+    jmp_buf out; lt.out=&out; if (setjmp(out)) assert(0);
+    Cpk c=for_match(path,(LaterMatch){.competition=65535});
+    assert(!strcmp(picked(&c,"Asset/a.txt"),"any") && !strcmp(picked(&c,"asset/own.txt"),"own") && !strcmp(picked(&c,"asset/late.txt"),"late"));
+    assert(!cpk_get(&c,"asset/off.txt") && !cpk_get(&c,"asset/snow.txt") && !cpk_get(&c,"asset/board.txt") && !cpk_get(&c,"asset/team.txt"));
+    c=for_match(path,(LaterMatch){.competition=2,.rain=1}); assert(!strcmp(picked(&c,"asset/a.txt"),"wet") && !strcmp(picked(&c,"asset/board.txt"),"ucl") && !cpk_get(&c,"asset/team.txt"));
+    c=for_match(path,(LaterMatch){.competition=2,.final=1,.night=1,.winter=1}); assert(!strcmp(picked(&c,"asset/a.txt"),"clear winter night") && !strcmp(picked(&c,"asset/board.txt"),"final"));
+    c=for_match(path,(LaterMatch){.competition=5,.night=1,.winter=1,.rain=1}); assert(!strcmp(picked(&c,"asset/a.txt"),"winter night") && !strcmp(picked(&c,"asset/board.txt"),"uel"));
+    c=for_match(path,(LaterMatch){.competition=-1,.scenes=1});
+    assert(!strcmp(picked(&c,"common/s_dr.fdc"),"rain") && !strcmp(picked(&c,"common/s_nf.fdc"),"night") && !strcmp(picked(&c,"common/s_df.fdc"),"day"));
+    assert(!strcmp(picked(&c,"common/walk.fdc"),"own walk") && !strcmp(picked(&c,"common/only.fdc"),"night only") && !cpk_get(&c,"asset/board.txt"));
+    /* the choice has a number: another match, the same files, the same number */
+    LaterMatch a={.competition=3}, b={.competition=2}, d={.competition=3,.winter=1}; const uint64_t mark=folder_match(&c,path,"st009",&a);
+    assert(mark==folder_match(&c,path,"st009",&d) && mark!=folder_match(&c,path,"st009",&b));
+    lt_free(); rm_tree(root);
+}
+/* Shared files of a pack that every stadium of this game reads by name: into the stadium's archive, under their own path. */
+static void test_shared_files(void) {
+    #define COMMON "Asset/model/bg/common/"
+    char root[512], path[1300]; assert(!make_root(root,sizeof root)); jmp_buf out; lt.out=&out; if (setjmp(out)) assert(0);
+    static uint8_t pic[0x60], empty[0x60], png[40], rgb[40]; memcpy(pic,"FTEX",4); pic[8]=2; pic[10]=4; pic[12]=4; pic[16]=1; memcpy(empty,pic,sizeof(pic)); empty[10]=empty[12]=0;
+    memcpy(png,"\x89PNG\r\n\x1a\n",8); png[25]=3; memcpy(rgb,png,sizeof(png)); rgb[25]=2;
+    static const struct { const char *dir,*file; const uint8_t *d; size_t n; int here, kept; } in[]={
+        {"goal/sourceimages/#windx11","goalnet_bsm_alp.ftex",pic,sizeof(pic),1,1},{"goal/sourceimages/#windx11","goalnet_bsm_alp_ed02.ftex",empty,sizeof(empty),1,0},
+        {"goal/sourceimages","x_netPat03.png",png,sizeof(png),1,1},{"goal/sourceimages","x_netPat04.png",rgb,sizeof(rgb),1,0},{"goal/sourceimages","x_netPat99.png",png,sizeof(png),0,0},
+        {"edit/audi/sourceimages","au_seat_ed01.png",png,sizeof(png),1,1},{"turf3d","turf3dtexlodu4.fmdl",pic,sizeof(pic),1,0},{"staff/sourceimages/#windx11","ca.ftex",pic,sizeof(pic),1,0}};
+    FxEntry e[8]; int n=0;
+    for (size_t i=0;i<sizeof(in)/sizeof(*in);++i) {
+        const char *dir=lt_text(COMMON "%s",in[i].dir); if (in[i].here) e[n++]=(FxEntry){(char *)dir,(char *)in[i].file,(uint8_t *)"old",3};
+        const char *to=lt_text("%s/stadiums/P/%s/%s",root,dir,in[i].file); make_dirs(to); FILE *f=fopen(to,"wb"); assert(f && fwrite(in[i].d,1,in[i].n,f)==in[i].n); fclose(f);
+    }
+    static Later l; memset(&l,0,sizeof(l)); const LaterStadium who={.tag="st037",.from="st009"}; l.s=&who;
+    snprintf(path,sizeof(path),"%s/common.cpk",root); fx_build_entries(path,e,n); assert(cpk_open(&l.common,path,0));
+    snprintf(path,sizeof(path),"%s/stadiums/P",root); folder_open(&l.mod,path); shared_files(&l);
+    assert(l.rest.n==3 && !l.pk.n);
+    for (size_t i=0;i<sizeof(in)/sizeof(*in);++i) { LaterFile *f=list_find(&l.rest,lt_text(COMMON "%s/%s",in[i].dir,in[i].file)); assert(!!f==in[i].kept && (!f || (f->d.n==in[i].n && !memcmp(f->d.p,in[i].d,f->d.n)))); }
+    lt_free(); rm_tree(root);
+    #undef COMMON
+}
+/* The archive is made again when the match needs other add-ons, not otherwise. */
+static SidestMatch the_match;
+static int say_match(SidestMatch *m) { *m=the_match; return 1; }
+static void test_addon_choice(void) {
+    char root[512], path[1300]; assert(!make_root(root,sizeof root)); const Span s=scene_of(3);
+    snprintf(path,sizeof(path),"%s/stadiums/P/Asset/model/bg/st009/#Win/st009.fpkd",root); make_dirs(path); FILE *f=fopen(path,"wb"); assert(f && fwrite(s.p,1,s.n,f)==s.n); fclose(f);
+    put_mod(root,"stadiums/P/Asset/model/bg/st009/#Win/st009.fpk","MODEL"); put_mod(root,"stadiums/P/AddOn/addon_config.ini","1 = B\n");
+    put_mod(root,"stadiums/P/AddOn/B/Comp/2/Asset/model/bg/common/x.ftex","0123456789");
+    sidest_game_folder("nowhere"); sidest_match=say_match; assert(sidest_configure(root)>=0 && pack_total==1 && sidest_stadium_addons());
+    Pack *p=packs[0]; unsigned char head[16]; the_match=(SidestMatch){1,0,0,0,0}; assert(p->id==37);
+    synth_read(p,head,sizeof(head),0); const uint64_t plain=p->chosen; assert(!sidest_stadium_changed(37) && !sidest_stadium_changed(5) && later_kept==p);
+    the_match.competition=405; assert(sidest_stadium_changed(37)); /* a stage of competition 2 */
+    synth_read(p,head,sizeof(head),16); assert(p->chosen==plain); /* in the middle of a reading nothing changes */
+    synth_read(p,head,sizeof(head),0); assert(p->chosen!=plain && !sidest_stadium_changed(37));
+    the_match.competition=3; the_match.night=1; synth_read(p,head,sizeof(head),0); assert(p->chosen==plain);
+    sidest_match=NULL; sidest_configure(""); rm_tree(root);
+}
+/* Twelve presets the later games use are filled in, none of this game's is changed. */
+static void test_presets(void) {
+    static uint8_t rows[8192]; for (size_t i=0;i<8192;i+=32) { rows[i+2]=0x80; rows[i+3]=0x3f; }
+    rows[32*66]=7; const Span made=presets_filled((Span){rows,sizeof(rows)}); assert(made.p); int changed=0;
+    for (size_t i=0;i<256;++i) changed+=memcmp(made.p+32*i,rows+32*i,32)!=0;
+    assert(changed==11 && made.p[32*66]==7 && fabs(rf(made,32*65+28)-0.2)<1e-6 && fabs(rf(made,32*200+4)-76/255.0)<1e-6);
+    assert(!presets_filled(made).p);
+}
+/* what a pack leaves to its own game: pictures, motions and models with their end missing */
+static void test_left_out(void) {
+    char kind[4]; assert(!strcmp(plain_name("ca_blou2018_bib_bsm.ftex",kind),"ca_blou_bib") && !strcmp(kind,"bsm"));
+    assert(!strcmp(plain_name("st_coat_band_2018a_mtl",kind),"st_coat_band") && !strcmp(kind,"mt") && !strcmp(plain_name("pr_tv01_nrm",kind),"pr_tv01"));
+    char root[512], path[700]; assert(!make_root(root,sizeof root)); const Span x=text_of("x");
+    #define STAFF "Asset/model/bg/common/staff"
+    #define WALKS "common/demo/anime"
+    const FxEntry e[7]={{STAFF,"ca_blou_band_bsm.ftex",x.p,1},{STAFF,"ca_blou_bib_bsm.ftex",x.p,1},{STAFF,"ca_blou_bib_mtm.ftex",x.p,1},{STAFF,"st_suit_non_bsm.ftex",x.p,1},{WALKS,"aisle_walk_02.gani",(uint8_t *)"2",1},{WALKS,"aisle_walk_15.gani",(uint8_t *)"5",1},{WALKS,"other.gani",(uint8_t *)"o",1}};
+    static Demo d; memset(&d,0,sizeof(d)); snprintf(path,sizeof(path),"%s/here.cpk",root); fx_build_entries(path,e,7); assert(cpk_open(&d.here,lt_text("%s",path),0));
+    const CpkFile *f=closest_picture(&d.here,STAFF "/","ca_blou2018_bib_bsm"); assert(f && ends(f->key,"/ca_blou_bib_bsm.ftex"));
+    f=closest_picture(&d.here,STAFF "/","ca_blou_bib_2018b_mtl"); assert(f && ends(f->key,"/ca_blou_bib_mtm.ftex"));
+    f=closest_picture(&d.here,STAFF "/","st_formal2018_non_bsm"); assert(f && ends(f->key,"/st_suit_non_bsm.ftex"));
+    assert(!closest_picture(&d.here,STAFF "/","xx_bsm") && !closest_picture(&d.here,STAFF "/","ca_blou") && !closest_picture(&d.here,STAFF "/","ca_blou_nrm"));
+    assert(same(demo_motion(&d,WALKS "/aisle_walk_16.gani"),"5") && same(demo_motion(&d,WALKS "/aisle_walk_01.gani"),"2") && !demo_motion(&d,WALKS "/run.gani").p);
+    { /* eyes get eyes, a body a body: the closest name of the other kind crashed a match in its tunnel scene */
+        const FxEntry t[4]={{WALKS,"dml_ent_aisle_turn_03.gani",(uint8_t *)"B",1},{WALKS,"dml_ent_aisle_idle01_eyes_target.gani",(uint8_t *)"E",1},{WALKS,"dml_ent_aisle_turn_03_ball.gani",(uint8_t *)"O",1},{WALKS,"dml_mobh_ent_01.gani",(uint8_t *)"M",1}};
+        static Demo k; memset(&k,0,sizeof(k)); snprintf(path,sizeof(path),"%s/kinds.cpk",root); fx_build_entries(path,t,4); assert(cpk_open(&k.here,lt_text("%s",path),0));
+        assert(same(demo_motion(&k,WALKS "/dml_ent_aisle_turn_03_eyes_target.gani"),"E") && same(demo_motion(&k,WALKS "/dml_ent_aisle_turn_04.gani"),"B") && same(demo_motion(&k,WALKS "/dml_mobH_ent_07.gani"),"M"));
+        assert(!demo_motion(&k,WALKS "/dml_ent_aisle_turn_04_ball.gani").p);
+    }
+    Span m={lt_get(0x60),0x60}; memset(m.p,0,m.n); w32(m,0x30,0x50); w32(m,0x34,0x14); assert(fm_whole(m).n==0x64); w32(m,0x34,0x10); assert(fm_whole(m).p==m.p); w32(m,0x34,0x90); assert(fm_whole(m).p==m.p);
+    Map none={0}; assert(!map_at(&none,0,0) && map_at(&none,0,1) && !none.n);
+    rm_tree(root);
+}
+static Span named_thing(uint32_t kind,const char *path) { Span s=span_copy(counting(kind==TRACK_THING ? 444 : 164)); const size_t o=kind==TRACK_THING ? 36 : 4; memset(s.p+o,0,128); memcpy(s.p+o,path,strlen(path)); return s; }
+static Span later_thing(uint32_t kind,const char *path) { Span s=span_copy(counting(kind==TRACK_THING ? 444 : 156)); const size_t o=kind==TRACK_THING ? 32 : 2; memset(s.p+o,0,128); memcpy(s.p+o,path,strlen(path)); return s; } /* as a later game has it */
+static Span one_scene(const Track *t,size_t n) { const Part p={"cpk_dat/a.fdc",tracks_write(t,n)}; return parts_write(&p,1); }
+/* a pack that takes the place of the tunnel and the walk-out every stadium shares: they get the stadium's own names, the
+ * tunnel's folders names as long as before */
+#define GOES "cpk_dat/common/demo/fixdemoobj/passage/"
+static void test_shared_names(void) {
+    char root[512], path[700]; assert(!make_root(root,sizeof root)); static Demo d; static Collect c; static Pack p; memset(&d,0,sizeof(d)); memset(&c,0,sizeof(c)); snprintf(p.name,sizeof(p.name),"x"); snprintf(p.from,sizeof(p.from),"st009"); snprintf(p.tag,sizeof(p.tag),"st037"); p.id=37; d.p=&p;
+    Track cam[2]={{TRACK_PICTURE,named_thing(TRACK_PICTURE,GOES "passage_st007/light_config.xml")},{TRACK_CAMERA,counting(284)}}, obj[1]={{TRACK_THING,named_thing(TRACK_THING,GOES "passage_st007/passage_st007.xml")}};
+    const Span here_cam=one_scene(cam,2), here_obj=one_scene(obj,1);
+    const FxEntry e[5]={{CUTS,"ent_007_st007_cmn_cam.fdc",here_cam.p,here_cam.n},{CUTS,"ent_007_st007_obj.fdc",here_obj.p,here_obj.n},{CUTS,"ent_007_passage02_cmn_pl.fdc",here_cam.p,here_cam.n},{CUTS,"ent_009_st000_cmn_cam.fdc",here_cam.p,here_cam.n},{CUTS,"ent_001_view_st000_mob.fdc",here_cam.p,here_cam.n}};
+    snprintf(path,sizeof(path),"%s/dt12_ps4.cpk",root); fx_build_entries(path,e,5);
+    Grow g={0}; const FxProp lumen[1]={{"lumen",8,{bits(5),0}}}; fx_ent(&g,"SpotLight",9,lumen,1);
+    static const char *const file[4]={"passage_02.fpk","passage_02.fpkd","light_config.fpk","light_config.fpkd"};
+    for (int i=0;i<4;++i) {
+        Pk k={0}; PkFile f[2]={{lt_text("/Assets/pes16/demo/fixdemoobj/passage/tunnel/a.bin"),span_copy(text_of("/Assets/pes16/demo/fixdemoobj/passage/passage_01/b.tga /fixdemoobj/passage/common/c"))},{lt_text("/Assets/pad.bin"),{lt_get(9000),9000}}};
+        for (size_t q=0;q<9000;++q) f[1].d.p[q]=(uint8_t)(q*q>>3^q*31); k.f=f; k.n=2; memcpy(k.head,i&1 ? "foxfpkd" : "foxfpk",i&1 ? 7 : 6); const Span made=pk_write(&k);
+        snprintf(path,sizeof(path),"%s/mod/common/demo/fixdemoobj/passage/passage_02/#Win/%s",root,file[i]); make_dirs(path); write_file(path,made.p,made.n);
+    }
+    cam[0].d=later_thing(TRACK_PICTURE,GOES "passage_01/light_config.xml"); const Span walk=one_scene(cam,2);
+    const Track shows[2]={{TRACK_THING,later_thing(TRACK_THING,"cpk_dat/common/demo/fixdemoobj/st004_bg/st004_bg_all.xml")},{TRACK_CAMERA,counting(284)}}; const Span crowd=one_scene(shows,2);
+    snprintf(path,sizeof(path),"%s/mod/" CUTS "/ent_007_passage02_cmn_cam.fdc",root); make_dirs(path); write_file(path,walk.p,walk.n);
+    cam[0].d=counting(64); cam[0].kind=TRACK_FADE; const Span line=one_scene(cam,2);
+    snprintf(path,sizeof(path),"%s/mod/" CUTS "/ent_009_st000_cmn_cam.fdc",root); write_file(path,line.p,line.n);
+    snprintf(path,sizeof(path),"%s/mod/" CUTS "/ent_001_view_st000_mob.fdc",root); write_file(path,crowd.p,crowd.n);
+    snprintf(path,sizeof(path),"%s/mod",root); assert(demo_all(&d,&c,root,path)==1);
+    assert(d.tunnel && !d.around);
+    static const char *const want[]={"fixdemoobj/passage/passage_st037/#win/passage_st037.fpk","fixdemoobj/passage/passage_st037/#win/light_config.fpkd","fixdemoobj/passage/passage_st037/passage_st037.xml","fixdemo/ent/cut_data/ent_obj_passage_st037.fdc","fixdemo/ent/cut_data/ent_007_st037_cmn_cam.fdc","fixdemo/ent/cut_data/ent_007_st037_cmn_pl.fdc","fixdemo/ent/cut_data/ent_009_st037_cmn_cam.fdc"};
+    for (size_t i=0;i<7;++i) assert(collected(&c,lt_text("@dt12_ps4.cpk/common/demo/%s",want[i])));
+    assert(!collected(&c,"@dt12_ps4.cpk/" CUTS "/ent_001_view_st037_mob.fdc")); /* another stadium's surroundings */
+    for (size_t i=0;i<c.count;++i) {
+        const Span f={c.items[i].mem,(size_t)c.items[i].size}; size_t n, m;
+        if (ends(c.items[i].key,"/passage_st037.fpk")) { PkList l={0}; const Pk *k=pk_add(&l,"a.fpk",f); assert(strstr(k->f[0].name,"/passage/tun037/a.bin") && same(k->f[0].d,"/Assets/pes16/demo/fixdemoobj/passage/passage037/b.tga /fixdemoobj/passage/common/c")); }
+        if (ends(c.items[i].key,"/ent_007_st037_cmn_cam.fdc")) { const Track *t=tracks_read(parts_read(f,&n)[0].d,&m); int lit=0; for (size_t k=0;k<m;++k) if (t[k].kind==TRACK_PICTURE) { ++lit; assert(!strcmp((char *)t[k].d.p+4,GOES "passage_st037/light_config.xml")); } assert(lit==1); }
+        if (ends(c.items[i].key,"/ent_obj_passage_st037.fdc")) assert(!strcmp((char *)tracks_read(parts_read(f,&n)[0].d,&m)[0].d.p+36,GOES "passage_st037/passage_st037.xml"));
+    }
+    drop_items(&c,0); free(c.items); memset(&c,0,sizeof(c)); rm_tree(root);
+}
+/* a pack's table says which of its scenes play for a stadium: kind 1, value 9 is st009; 0 and 2 are everyone's */
+static void test_table_plays(void) {
+    static const char *const text[]={"ENT","ours.fdc","theirs.fdc"}; const uint32_t rows=2, strings=1+10*rows, nb=2+2+10*rows; Grow g={0}; uint32_t size=0;
+    const uint32_t at_s=56, at_b=at_s+4*strings, at_p=at_b+2*nb;
+    const uint32_t head[14]={0,strings,0,0,nb,0,0,0,at_s,0,0,at_b,0,at_p}; for (int i=0;i<14;++i) g32(&g,head[i]);
+    for (uint32_t i=0;i<strings;++i) { size+=(uint32_t)(i==0 ? 3 : i==1 ? 8 : i==11 ? 10 : 0); g32(&g,size); }
+    g16(&g,0); g16(&g,1); g16(&g,0); g16(&g,2);
+    for (uint32_t r=0;r<rows;++r) for (int i=0;i<10;++i) g16(&g,i ? 0 : r ? 2<<8|1 : 9<<8|1);
+    for (int i=0;i<3;++i) gput(&g,text[i],strlen(text[i]));
+    const Span s={g.p,g.n}; assert(table_plays(s,"ours.fdc") && !table_plays(s,"theirs.fdc") && !table_plays(s,"none.fdc") && !table_plays(text_of("x"),"ours.fdc"));
 }
 int main(void) {
     (void)fx_build_archive;
     jmp_buf out; lt.out=&out;
     if (setjmp(out)) { printf("FAIL: %s\n",lt.why); return 1; }
-    test_hashes(); test_package(); test_pitch_pictures(); test_colour_tables(); test_tracks(); test_scene_files(); test_scene_end(); test_camera_paths(); test_metal(); test_glow(); test_play_only(); test_covers(); test_copies(); test_exposure(); test_tunnel_light(); test_probes(); test_sky(); test_glass(); test_glass_around(); test_light_pictures(); test_fewer_lamps(); test_presets(); test_aerial_light(); test_day_opening(); test_day_shell(); test_low_sun(); test_day_scene(); test_lamp_scale(); test_motion(); test_scene_room(); lt_free();
+    test_hashes(); test_package(); test_pitch_pictures(); test_colour_tables(); test_tracks(); test_scene_files(); test_scene_end(); test_camera_paths(); test_metal(); test_glow(); test_play_only(); test_covers(); test_copies(); test_exposure(); test_tunnel_light(); test_probes(); test_sky(); test_glass(); test_glass_around(); test_light_pictures(); test_fewer_lamps(); test_aerial_light(); test_day_opening(); test_day_shell(); test_low_sun(); test_day_scene(); test_lamp_scale(); test_motion(); test_scene_room(); test_left_out(); test_shared_names(); test_table_plays(); lt_free();
     if (!setjmp(out)) { r32((Span){NULL,0},4); assert(0); } /* reading past the end ends the translation */
-    test_pack(); test_extra();
+    test_presets(); test_pack(); test_folder(); test_addons(); test_shared_files(); test_addon_choice();
     puts("Sidest later stadiums: hashes, packages, pitch pictures, colour tables, scenes, motions, ids PASS");
     return 0;
 }

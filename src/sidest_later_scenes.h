@@ -157,17 +157,21 @@ static Span motion_older(Span d) {
 #define DEMO_ARCHIVE "dt12_ps4.cpk"
 typedef struct { const char *key; int64_t off, size; } Event; /* a .seq inside one of this game's scenes; off: in the archive */
 typedef struct {
-    Cpk here, later[24]; size_t laters; const Pack *p;
+    Cpk here, later[1]; size_t laters; const Pack *p; /* later: the mod's own files */
     const char *moment; Event *event; size_t events; /* of the moment looked up last */
     int around, tunnel; /* it has surroundings and a tunnel of its own */
     int day; /* what lies around it has another look by day */
+    int shared; /* what is being read goes by a name all stadiums share: SHARED_... */
 } Demo;
+/* Packs made for Football Life mostly do not name their scenes and tunnel after the stadium: they replace those every
+ * stadium shares, as its tools use the pack for that stadium only. Here they get names of the stadium's own. */
+enum { SHARED_TUNNEL=1, SHARED_AROUND, SHARED_SCENE };
 static Span demo_find(Demo *d,const char *path) {
-    for (size_t i=0;i<d->laters;++i) { const CpkFile *f=cpk_get(&d->later[i],path); if (f) { LaterFile x={f->path,{NULL,0},d->later[i].host,f->off,f->size}; return load(&x); } }
+    for (size_t i=0;i<d->laters;++i) { const CpkFile *f=cpk_get(&d->later[i],path); if (f) { LaterFile x=cpk_file(&d->later[i],f); return load(&x); } }
     return (Span){NULL,0};
 }
 static int demo_file(Demo *d,const char *path,LaterFile *file) {
-    for (size_t i=0;i<d->laters;++i) { const CpkFile *f=cpk_get(&d->later[i],path); if (f) { *file=(LaterFile){f->path,{NULL,0},d->later[i].host,f->off,f->size}; return 1; } }
+    for (size_t i=0;i<d->laters;++i) { const CpkFile *f=cpk_get(&d->later[i],path); if (f) { *file=cpk_file(&d->later[i],f); return 1; } }
     return 0;
 }
 static Span demo_here(Demo *d,const char *path) {
@@ -211,11 +215,41 @@ static Span demo_event(Demo *d,const char *moment,const char *name) {
     if (!best) lt_fail("%s not found",name);
     LaterFile x={(char *)name,{NULL,0},d->here.host,best->off,best->size}; return load(&x);
 }
+/* The first "/fixdemoobj/stNNN_bg/" of a text, or NULL. */
+static const char *bg_folder(const char *s) {
+    static const char at[]="/fixdemoobj/";
+    for (;(s=strstr(s,at));++s) if (stadium_tag_at(s+sizeof(at)-1) && !strncmp(s+sizeof(at)+4,"_bg/",4)) return s;
+    return NULL;
+}
+/* What a motion moves, by its (lower case) name: a body, the eyes, someone of the crowd; -1 for a ball, a cup, a hand and
+ * other things. Each has bones of its own: one with more of them than expected writes over other memory of the game. */
+static int motion_kind(const char *name) {
+    static const char *const things[]={"_ball","_cup_","_prop_","gadget","flagboard","leutor","_face","lhand","rhand"};
+    for (size_t i=0;i<sizeof(things)/sizeof(*things);++i) if (strstr(name,things[i])) return ends(name,"_eyes_target.gani") ? 1 : -1;
+    return ends(name,"_eyes_target.gani") ? 1 : starts(name,"dml_mobh") ? 2 : 0;
+}
+/* This game's motion for one a pack leaves to its own game: the closest name in the same folder that moves the same, then
+ * the closest number. */
+static Span demo_motion(Demo *d,const char *path) {
+    char *want=lt_text("%s",path); lowercase(want); const size_t dir=(size_t)(base_name(want)-want); const CpkFile *best=NULL; size_t most=dir+8; long off=0; const int kind=motion_kind(want+dir);
+    if (kind<0) return (Span){NULL,0};
+    for (size_t i=0;i<d->here.n;++i) {
+        const char *key=d->here.f[i].key; size_t n=0; if (strncmp(key,want,dir) || !ends(key,".gani") || motion_kind(key+dir)!=kind) continue;
+        while (want[n] && want[n]==key[n]) ++n;
+        while (n>dir && isdigit((uint8_t)want[n-1])) --n;
+        const long away=labs(strtol(want+n,NULL,10)-strtol(key+n,NULL,10));
+        if (n>most || (n==most && best && away<off)) { best=&d->here.f[i]; most=n; off=away; }
+    }
+    if (!best) return (Span){NULL,0};
+    LaterFile x=cpk_file(&d->here,best); return load(&x);
+}
 /* The path of a track's thing or light as this stadium has it; 0 when neither game's file can be used. */
 static int demo_path(Demo *d,Track *t) {
     char *path=(char *)t->d.p+(t->kind==TRACK_THING ? 36 : 4), was[129]; const Pack *p=d->p;
     snprintf(was,sizeof(was),"%.128s",path);
     if (!*was) return 1;
+    if (d->shared==SHARED_TUNNEL && strstr(was,"/fixdemoobj/passage/")) return 0; /* the stadium's own scene puts it there, and lights it */
+    if (d->shared==SHARED_SCENE && bg_folder(was)) return 0;
     const int around=strstr(was,lt_text("/%s_bg/",p->from))!=NULL, tunnel=strstr(was,lt_text("/passage_%s/",p->from))!=NULL;
     if ((around && d->around && t->kind==TRACK_THING) || (tunnel && d->tunnel)) { replace((Span){(uint8_t *)path,strlen(was)},p->from,p->tag); return 1; }
     if (t->kind!=TRACK_THING) return 1;
@@ -272,7 +306,9 @@ static Span demo_scene(Demo *d,Span fdc,const char *moment,const char *own,Span 
         if (group_track(&t[i])) continue;
         Track x={t[i].kind,track_older(t[i].kind,t[i].d)};
         if (x.kind==TRACK_PICTURE && (camera_only || tunnel)) continue; /* another file of the row has the light */
-        if ((x.kind==TRACK_THING || x.kind==TRACK_PICTURE) && !demo_path(d,&x)) lt_fail("it shows %.128s, which this game lacks",(char *)x.d.p+36);
+        const int known=(x.kind!=TRACK_THING && x.kind!=TRACK_PICTURE) || demo_path(d,&x);
+        if (!known && (d->shared==SHARED_TUNNEL || d->shared==SHARED_AROUND)) continue; /* the rest of the scene can do without */
+        if (!known) lt_fail("it shows %.128s, which this game lacks",(char *)x.d.p+(x.kind==TRACK_THING ? 36 : 4));
         if (d->day && x.kind==TRACK_THING && ends(own,"_df.fdc")) by_day(d,(char *)x.d.p+36);
         if (x.kind==TRACK_CAMERA && settings.p) { out[m++]=(Track){TRACK_PICTURE,settings}; settings.p=NULL; }
         out[m++]=x;
@@ -281,11 +317,12 @@ static Span demo_scene(Demo *d,Span fdc,const char *moment,const char *own,Span 
     if (!camera_only && has_kind(out,m,TRACK_CAMERA) && !has_kind(out,m,TRACK_FADE)) { const Span end=demo_ending(d,moment,own); if (end.p) scene_end(out,&m,end); }
     part[0]=(Part){lt_text("cpk_dat/" SCENES "%s/cut_data/%s",moment,own),tracks_write(out,m)};
     for (size_t i=1;i<n;++i) {
-        const char *name=part[i].name, *path=starts(name,"cpk_dat/") ? name+8 : name; const int event=ends(name,".seq"), motion=ends(name,".gani");
+        const char *name=part[i].name, *path=starts(name,"cpk_dat/") ? name+8 : name; const int event=ends(name,".seq"), motion=ends(name,".gani"); int instead=0;
         Span x=part[i].d;
         if (event) x=demo_event(d,moment,name);
         else if (x.n==4) { /* left out of the scene there: this game waits for ever for the whole file */
             x=demo_here(d,path); if (!x.p) x=demo_find(d,path);
+            if (!x.p && motion) { x=demo_motion(d,path); instead=x.p!=NULL; }
             if (!x.p) lt_fail("%s not found",name);
         }
         if (motion) x=motion_older(x);
@@ -293,6 +330,7 @@ static Span demo_scene(Demo *d,Span fdc,const char *moment,const char *own,Span 
         part[i].d=x;
         /* the game reads these as files of their own as well */
         if ((motion || ends(name,".ask")) && !cpk_get(&d->here,path) && add_bytes(c,lt_text("@" DEMO_ARCHIVE "/%s",path),x,d->p)) lt_fail("not enough memory");
+        if (instead && c->count && ends(c->items[c->count-1].key,".gani")) c->items[c->count-1].rank=-1; /* another pack may bring it */
     }
     return parts_write(part,n);
 }
@@ -304,7 +342,7 @@ static Span demo_picture(Demo *d,const char *folder,const char *name) { /* one o
     static const char demo[]="/Assets/pes16/demo/"; const char *dot=strrchr(name,'.'); if (!starts(folder,demo) || !dot) return (Span){NULL,0};
     const char *path=lt_text("common/demo/%s/#windx11/%.*s.ftex",folder+strlen(demo),(int)(dot-name),name), *slashes=strstr(path,"//"); if (slashes) path=lt_text("%.*s%s",(int)(slashes-path),path,slashes+1);
     path=swap_tag(path,d->p->tag,d->p->from);
-    for (size_t a=0;a<d->laters;++a) { const CpkFile *f=cpk_get(&d->later[a],path); if (f) { LaterFile x={f->path,{NULL,0},d->later[a].host,f->off,f->size}; return load(&x); } }
+    for (size_t a=0;a<d->laters;++a) { const CpkFile *f=cpk_get(&d->later[a],path); if (f) { LaterFile x=cpk_file(&d->later[a],f); return load(&x); } }
     return (Span){NULL,0};
 }
 static void add_picture(Demo *d,Collect *c,const char *folder,const char *stem,Span made) {
@@ -501,7 +539,7 @@ static void light_pictures(Demo *d,Collect *c,Pk *k) {
             for (size_t i=0;i<c->count && !have;++i) have=!strcmp(c->items[i].key,key);
             for (size_t a=0;a<d->laters && !have;++a) {
                 const CpkFile *f=cpk_get(&d->later[a],was); if (!f) continue;
-                LaterFile x={f->path,{NULL,0},d->later[a].host,f->off,f->size}; if (tex_format(&x)>=12) continue;
+                LaterFile x=cpk_file(&d->later[a],f); if (tex_format(&x)>=12) continue;
                 if (add_bytes(c,to,load(&x),d->p)) lt_fail("not enough memory");
                 have=1;
             }
@@ -560,7 +598,7 @@ static void glass_cube(Demo *d,Glass *g) {
     for (int night=1;night>=0;--night) for (size_t a=0;a<d->laters;++a) for (size_t i=0;i<d->later[a].n;++i) {
         const CpkFile *f=&d->later[a].f[i]; const char *file=base_name(f->key); if (!starts(f->key,g->root) || !starts(file,night ? "light_config_n" : "light_config") || !ends(file,".fpk")) continue;
         const CpkFile *s=cpk_get(&d->later[a],lt_text("%sd",f->key)); if (!s) continue;
-        LaterFile x={f->path,{NULL,0},d->later[a].host,f->off,f->size}, y={s->path,{NULL,0},d->later[a].host,s->off,s->size};
+        LaterFile x=cpk_file(&d->later[a],f), y=cpk_file(&d->later[a],s);
         const Span rpd=captures_of(&x); if (!rpd.p) continue;
         PkList list={0}; const Pk *scenes=pk_add(&list,"light.fpkd",load(&y));
         for (size_t j=0;j<scenes->n;++j) if (is_fox(scenes->f[j].d)) {
@@ -572,55 +610,113 @@ static void glass_cube(Demo *d,Glass *g) {
     }
 }
 /* The packages and pictures of a folder of things, under the stadium's id. `around`: what lies around the stadium. */
+static int collected(const Collect *c,const char *to) {
+    char *key=lt_text("%s",to); lowercase(key);
+    for (size_t i=0;i<c->count;++i) if (!strcmp(c->items[i].key,key)) return 1;
+    return 0;
+}
+static void put_picture(Collect *c,const Pack *p,const char *to,LaterFile *x) {
+    uint8_t head[0x40+16*FTEX_MOST_MIPS]; const size_t n=x->size<(int64_t)sizeof(head) ? (size_t)x->size : sizeof(head); size_t len=0; int bad;
+    if (tex_format(x)>=12) return;
+    if (host_read(x->host,head,n,x->off)) lt_fail("cannot read %s",x->path);
+    uint8_t *made=ftex_is_short(head,n) ? ftex_mend(load(x).p,(size_t)x->size,&len) : NULL;
+    if (made) { bad=add_bytes(c,to,(Span){made,len},p); free(made); }
+    else if (!(bad=add_override(c,to,x->host,x->size,p->rank,p->id))) c->items[c->count-1].at=x->off;
+    if (bad) lt_fail("not enough memory");
+}
+/* The folders a package names below `at`, with the names they get here, of the same length. */
+#define THINGS_AT "/fixdemoobj/"
+#define TUNNELS_AT "/fixdemoobj/passage/"
+typedef struct { char was[32], own[32]; } Dir;
+typedef struct { Dir d[16]; size_t n; } Dirs;
+static int own_bg(const char *was,const char *tag,char *own) { if (strlen(was)!=8 || !stadium_tag_at(was) || strcmp(was+5,"_bg")) return 0; memcpy(own,tag,5); return 1; }
+static int own_passage(const char *was,const char *tag,char *own) { /* "passage_st014" as the stadium's own, "passage_02" "passage037", "tunnel" "tun037" */
+    const size_t n=strlen(was); if (n<5 || !strcmp(was,"common")) return 0;
+    memcpy(own+n-3,tag+2,3); return 1;
+}
+static void dir_add(Dirs *l,const char *was,size_t n,int (*name)(const char *,const char *,char *),const char *tag) {
+    Dir x={0}; if (!n || n>=sizeof(x.was)) return;
+    memcpy(x.was,was,n); memcpy(x.own,was,n);
+    for (size_t i=0;i<l->n;++i) if (!strcmp(l->d[i].was,x.was)) return;
+    if (l->n<sizeof(l->d)/sizeof(*l->d) && name(x.was,tag,x.own)) l->d[l->n++]=x;
+}
+static void own_folders(Dirs *l,Pk *k,const char *at,int (*name)(const char *,const char *,char *),const char *tag) {
+    const size_t head=strlen(at);
+    for (size_t j=0;j<k->n;++j) for (int text=0;text<2;++text) {
+        const Span s=text ? (Span){(uint8_t *)k->f[j].name,strlen(k->f[j].name)} : k->f[j].d;
+        for (size_t o=0;o+head<s.n;++o) {
+            const uint8_t *hit=memchr(s.p+o,'/',s.n-head-o); if (!hit) break;
+            o=(size_t)(hit-s.p); if (memcmp(hit,at,head)) continue;
+            size_t n=0; while (o+head+n<s.n && (isalnum(hit[head+n]) || hit[head+n]=='_')) ++n;
+            if (o+head+n<s.n && hit[head+n]=='/') dir_add(l,(const char *)hit+head,n,name,tag);
+        }
+    }
+    for (size_t i=0;i<l->n;++i) pk_rename(k,lt_text("%s%s/",at,l->d[i].was),lt_text("%s%s/",at,l->d[i].own));
+}
+/* The pictures of those folders: the pack's, else this game's where it has a folder of that name. */
+static void folder_pictures(Demo *d,Collect *c,const Dirs *l,const char *home) {
+    for (int game=0;game<2;++game) for (size_t i=0;i<l->n;++i) {
+        const Cpk *from=game ? &d->here : &d->later[0]; const char *dir=lt_text("%s%s/",home,l->d[i].was);
+        for (size_t j=0;j<from->n;++j) {
+            const CpkFile *f=&from->f[j]; if (!starts(f->key,dir) || !ends(f->key,".ftex")) continue;
+            const char *to=lt_text("@" DEMO_ARCHIVE "/%s%s/%s",home,l->d[i].own,f->path+strlen(dir)); LaterFile x=cpk_file(from,f);
+            if (!collected(c,to)) put_picture(c,d->p,to,&x);
+        }
+    }
+}
 static int demo_folder(Demo *d,Collect *c,const char *folder,int around) {
-    const Pack *p=d->p; const char *root=lt_text(THINGS "%s/",folder); size_t packages=0; Glass own={c,root,NULL,0}, *glass=around ? &own : NULL;
+    const Pack *p=d->p; const char *root=lt_text(THINGS "%s/",folder); size_t packages=0; Dirs dirs={0}; Glass own={c,root,NULL,0}, *glass=around ? &own : NULL;
     for (size_t a=0;a<d->laters && !packages;++a) for (size_t i=0;i<d->later[a].n;++i) {
         const CpkFile *f=&d->later[a].f[i]; const int package=ends(f->key,".fpk") || ends(f->key,".fpkd");
         if (!starts(f->key,root) || (around && starts(base_name(f->key),"light_config"))) continue; /* try_lights */
-        const char *to=lt_text("@" DEMO_ARCHIVE "/%s",swap_tag(f->path,p->from,p->tag)); LaterFile x={f->path,{NULL,0},d->later[a].host,f->off,f->size};
+        const char *to=lt_text("@" DEMO_ARCHIVE "/%s",swap_tag(f->path,p->from,p->tag)); LaterFile x=cpk_file(&d->later[a],f);
         if (package) {
             Pk *k=demo_package(d,to,&x,around,glass,NULL); if (!around) light_older(k,1);
             if (!around && ends(f->key,"/light_config.fpkd")) {
                 const CpkFile *q=cpk_get(&d->later[a],lt_text("%.*s",(int)strlen(f->key)-1,f->key)); LaterFile y={0};
                 light_pictures(d,c,k);
-                if (q) { y=(LaterFile){q->path,{NULL,0},d->later[a].host,q->off,q->size}; glass_picture(d,c,k,to,&y); }
+                if (q) { y=cpk_file(&d->later[a],q); glass_picture(d,c,k,to,&y); }
             }
+            if (d->shared==SHARED_AROUND) own_folders(&dirs,k,THINGS_AT,own_bg,p->tag);
             const Span made=pk_write(k);
             if (around && made.n>((size_t)24<<20)) lt_fail("%s is too large",folder); /* this game's largest has 21.6 MB */
             if (add_bytes(c,to,made,p)) lt_fail("not enough memory");
             ++packages;
         } else if (ends(f->key,".ftex")) {
-            uint8_t head[0x40+16*FTEX_MOST_MIPS]; const size_t n=f->size<(int64_t)sizeof(head) ? (size_t)f->size : sizeof(head); size_t len=0; int bad;
-            if (tex_format(&x)>=12) continue;
-            if (host_read(x.host,head,n,f->off)) lt_fail("cannot read %s",f->path);
-            uint8_t *made=ftex_is_short(head,n) ? ftex_mend(load(&x).p,(size_t)f->size,&len) : NULL;
-            if (made) { bad=add_bytes(c,to,(Span){made,len},p); free(made); }
-            else if (!(bad=add_override(c,to,x.host,f->size,p->rank,p->id))) c->items[c->count-1].at=f->off;
-            if (bad) lt_fail("not enough memory");
+            put_picture(c,p,to,&x);
         }
     }
+    if (packages && d->shared==SHARED_AROUND) folder_pictures(d,c,&dirs,THINGS);
     return packages>0;
 }
-/* The table of material presets, 256 rows of 8 numbers, with the rows that are empty here and used by the later game
- * filled from it: a material with an empty one, such as the Allianz Arena's roof, is red. No row this game has changes. */
+/* The table of material presets, 256 rows of 8 numbers. Later games use twelve that are empty here, and a material with
+ * an empty one, such as the Allianz Arena's roof, is red: see-through ones (65 to 70, the last number is how far) and
+ * smooth paint (200 to 204, 250). No row this game has changes. */
 #define PRESET_ARCHIVE "dt00_ps4.cpk"
 #define PRESETS "fox/asset/#win/material_params.fmtt"
-static Span presets_filled(Span here,Span later) {
+static const struct { uint8_t row, v[8]; } later_presets_[]={ /* in 255ths */
+    {65,{3,0,0,0,255,255,255,51}},{66,{3,0,0,0,255,255,255,76}},{67,{3,0,0,0,255,255,255,102}},
+    {68,{3,0,0,0,255,255,255,127}},{69,{3,0,0,0,255,255,255,153}},{70,{3,0,0,0,255,255,255,178}},
+    {200,{9,76,0,0,229,255,204,239}},{201,{11,76,0,0,229,255,204,204}},{202,{7,76,0,0,255,255,255,204}},
+    {203,{11,76,0,0,204,255,153,204}},{204,{11,76,0,0,229,255,204,229}},{250,{10,153,0,0,255,255,255,0}}};
+static Span presets_filled(Span here) {
     static const uint8_t none[32]={0,0,0x80,0x3f}; uint32_t filled=0;
-    if (here.n!=8192 || later.n!=8192) lt_fail("the table of material presets has another size");
+    if (here.n!=8192) lt_fail("the table of material presets has another size");
     const Span out=span_copy(here);
-    for (size_t i=0;i<8192;i+=32) if (!memcmp(here.p+i,none,32) && memcmp(later.p+i,none,32)) { memcpy(out.p+i,later.p+i,32); ++filled; }
+    for (size_t i=0;i<sizeof(later_presets_)/sizeof(*later_presets_);++i) {
+        const size_t at_=32*(size_t)later_presets_[i].row; if (memcmp(here.p+at_,none,32)) continue;
+        for (size_t k=0;k<8;++k) wf(out,at_+4*k,later_presets_[i].v[k]/255.0);
+        ++filled;
+    }
     return filled ? out : (Span){NULL,0};
 }
-static void presets_add(Collect *c,const Pack *p,const char *game,const char *later) {
-    Cpk here={0}, there={0};
+static void presets_add(Collect *c,const Pack *p,const char *game) {
+    Cpk here={0};
     for (size_t i=0;i<c->count;++i) if (ends(c->items[i].key,PRESETS)) return; /* a mod has its own */
-    if (!cpk_open(&here,lt_text("%s/" PRESET_ARCHIVE,game),0) || !cpk_open(&there,lt_text("%s/Data/dt00_x64.cpk",later),0)) return;
-    const CpkFile *a=cpk_get(&here,PRESETS), *b=cpk_get(&there,PRESETS); if (!a || !b) return;
-    LaterFile x={a->path,{NULL,0},here.host,a->off,a->size}, y={b->path,{NULL,0},there.host,b->off,b->size};
-    const Span made=presets_filled(load(&x),load(&y));
+    if (!cpk_open(&here,lt_text("%s/" PRESET_ARCHIVE,game),0)) return;
+    const CpkFile *a=cpk_get(&here,PRESETS); if (!a) return;
+    LaterFile x=cpk_file(&here,a); const Span made=presets_filled(load(&x));
     if (made.p && add_bytes(c,lt_text("@" PRESET_ARCHIVE "/%s",a->path),made,p)) lt_fail("not enough memory");
-    if (made.p) printf("Sidest: the material presets only the later game has were added\n");
 }
 /* Leaves what `c` had before: `c->count` was `n`. */
 static void drop_items(Collect *c,size_t n) { while (c->count>n) { Override *o=&c->items[--c->count]; free(o->key); free(o->name); free(o->host); free(o->mem); } }
@@ -696,7 +792,7 @@ static int try_lights(Demo *d,Collect *c,const void *with) {
         if (!starts(f->key,dir) || !ends(file,".fdc") || !strstr(file,"_env") || !strstr(file,"aerial") || !strstr(file,p->from)) continue;
         const Span like=demo_here(d,lt_text("%s%s",dir,swap_tag(file,p->from,"st002")));
         if (!like.p || demo_here(d,f->key).p) continue;
-        size_t n, tracks, own; LaterFile x={f->path,{NULL,0},d->later[a].host,f->off,f->size}; Part *part=parts_read(load(&x),&n), *mine=parts_read(like,&own); Track *t=tracks_read(part[0].d,&tracks); char light[129]="";
+        size_t n, tracks, own; LaterFile x=cpk_file(&d->later[a],f); Part *part=parts_read(load(&x),&n), *mine=parts_read(like,&own); Track *t=tracks_read(part[0].d,&tracks); char light[129]="";
         for (size_t j=0;j<tracks;++j) if (t[j].kind==TRACK_PICTURE) snprintf(light,sizeof(light),"%.128s",(char *)track_older(t[j].kind,t[j].d).p+4);
         char *dot=strrchr(light,'.'); const char *slash=strrchr(light,'/'), *root=lt_text("cpk_dat/" THINGS "%s_bg/",p->from);
         if (!dot || !slash || !starts(light,root)) continue;
@@ -724,43 +820,6 @@ static int try_lights(Demo *d,Collect *c,const void *with) {
     }
     return made>0;
 }
-/* Football Life has day openings its scene archive lacks among what its fans bring: SiderAddons/content/fans-server/Choreo,
- * by country, club and match. The one of the Allianz Arena is there for Bayern's home games: a day light for the
- * surroundings the archive has, and an opening that shows them under the names of st002. A folder with surroundings of
- * its own is another stadium's and stays out. The first such folder, by name. */
-#define FAN_FOLDER "SiderAddons/content/fans-server/Choreo"
-static int fan_light(const char *dir) { /* its light, and no other package */
-    int light=0, other=0; DIR *d=opendir(dir);
-    for (struct dirent *e;d && (e=readdir(d));) { char *low=lt_text("%s",e->d_name); lowercase(low); if (ends(low,".fpk")) { if (!strcmp(low,"light_config_df.fpk")) light=1; else if (!starts(low,"light_config")) other=1; } }
-    if (d) closedir(d);
-    return light && !other;
-}
-static const char *fan_folder(const char *dir,const char *from,int depth) {
-    if (fan_light(lt_text("%s/" THINGS "%s_bg/#Win",dir,from))) return dir;
-    const char *best=NULL; DIR *d=depth ? opendir(dir) : NULL;
-    for (struct dirent *e;d && (e=readdir(d));) {
-        const char *child=lt_text("%s/%s",dir,e->d_name); char *low=lt_text("%s",e->d_name); lowercase(low);
-        if (*low=='.' || !strcmp(low,"common") || !strcmp(low,"asset") || !is_dir(child) || (best && strcmp(child,best)>0)) continue;
-        const char *found=fan_folder(child,from,depth-1); if (found) best=found;
-    }
-    if (d) closedir(d);
-    return best;
-}
-static void fan_file(Demo *d,const char *path,const char *host) { /* a file as an archive of its own */
-    int64_t size; if (d->laters>=sizeof(d->later)/sizeof(*d->later) || !is_file(host,&size)) lt_fail("%s is missing",base_name(host));
-    Cpk *a=&d->later[d->laters++]; CpkFile *f=lt_get(sizeof(*f)); char *key=lt_text("%s",path); lowercase(key);
-    *f=(CpkFile){key,lt_text("%s",path),0,size}; *a=(Cpk){lt_text("%s",host),f,1};
-}
-static int names(const char *host,const char *what) { /* a scene names it */
-    int64_t size; if (!is_file(host,&size)) return 0;
-    LaterFile x={lt_text("%s",base_name(host)),{NULL,0},(char *)host,0,size}; const Span s=load(&x); const size_t n=strlen(what);
-    for (size_t i=0;i+n<=s.n;++i) if (!memcmp(s.p+i,what,n)) return 1;
-    return 0;
-}
-/* Its opening by day: what the fans bring says that there is one and what it shows. Its cameras are those of the later game
- * itself, which flies the same way by day and by night (its st002); those of the fans hang 115 m from the centre circle to
- * show what the stands hold up. Its light is this game's own of a day, st002's, which the later game has unchanged: that
- * of the fans has no sun of its own but the real one's 150,000 lux with the exposure for it, which leaves all black here. */
 /* The packages the scene shows once more, as they look by day. */
 static void day_packages(Demo *d,Collect *c) {
     const Pack *p=d->p; const char *root=lt_text(THINGS "%s_bg/",p->from); LaterFile scene; if (!demo_file(d,lt_text(SCENES "ent/cut_data/ent_obj_stadiumbg_%s_df.fdc",p->from),&scene)) return;
@@ -777,47 +836,130 @@ static void day_packages(Demo *d,Collect *c) {
         d->day=1;
     }
 }
+/* An opening by day without a light of its own gets this game's, st002's, which the later games have unchanged. */
 static int try_day(Demo *d,Collect *c,const void *with) {
-    const Pack *p=d->p; const char *dir=fan_folder(lt_text("%s/" FAN_FOLDER,(const char *)with),p->from,3), *cut=SCENES "ent/cut_data"; if (!dir) return 0;
-    DIR *list=opendir(lt_text("%s/%s",dir,cut)); char tag[8]="";
-    for (struct dirent *e;list && (e=readdir(list));) if (starts(e->d_name,"ent_001_aerial_st") && !strcmp(e->d_name+20,"_env_df.fdc") && names(lt_text("%s/%s/%s",dir,cut,e->d_name),lt_text("/%s_bg/light_config_df.",p->from))) snprintf(tag,sizeof(tag),"%.5s",e->d_name+15);
-    if (list) closedir(list);
-    if (!*tag || !names(lt_text("%s/%s/ent_obj_stadiumbg_%s_df.fdc",dir,cut,tag),lt_text("/%s_bg/",p->from))) return 0;
+    (void)with; const Pack *p=d->p; const char *cut=SCENES "ent/cut_data"; LaterFile f;
+    if (!demo_file(d,lt_text("%s/ent_001_aerial_%s_cam_df.fdc",cut,p->from),&f) || !demo_file(d,lt_text("%s/ent_obj_stadiumbg_%s_df.fdc",cut,p->from),&f) ||
+        demo_file(d,lt_text("%s/ent_001_aerial_%s_env_df.fdc",cut,p->from),&f) || demo_here(d,lt_text("%s/ent_obj_stadiumbg_%s_df.fdc",cut,p->from)).p) return 0;
     const Span light=demo_here(d,lt_text("%s/ent_001_aerial_st002_env_df.fdc",cut)); if (!light.p) return 0;
-    LaterFile night; const int has=demo_file(d,lt_text("%s/ent_001_aerial_%s_cam_nf.fdc",cut,p->from),&night);
-    static const char *const scene[]={"ent_001_aerial_%s_cam_df.fdc","ent_obj_stadiumbg_%s_df.fdc"};
-    for (int i=0;i<2;++i) {
-        const char *at_=strstr(scene[i],"%s"), *own=lt_text("%.*s%s%s",(int)(at_-scene[i]),scene[i],p->from,at_+2);
-        fan_file(d,lt_text("%s/%s",cut,own),lt_text("%s/%s/%.*s%s%s",dir,cut,(int)(at_-scene[i]),scene[i],tag,at_+2));
-        if (!i && has) { Cpk *a=&d->later[d->laters-1]; a->host=lt_text("%s",night.host); a->f[0].off=night.off; a->f[0].size=night.size; } /* the first is the cameras */
-    }
     size_t n; Part *part=parts_read(light,&n); const char *to=lt_text("%s/ent_001_aerial_%s_env_df.fdc",cut,p->tag);
     part[0].name=lt_text("cpk_dat/%s",to);
     if (add_bytes(c,lt_text("@" DEMO_ARCHIVE "/%s",to),parts_write(part,n),p)) lt_fail("not enough memory");
     day_packages(d,c);
     return 1;
 }
-static int has_day(Demo *d) { LaterFile f; return demo_file(d,lt_text(SCENES "ent/cut_data/ent_obj_stadiumbg_%s_df.fdc",d->p->from),&f) || demo_here(d,lt_text(SCENES "ent/cut_data/ent_obj_stadiumbg_%s_df.fdc",d->p->from)).p; }
 static const char *const walk_out[]={"_cmn_cam.fdc","_cmn_pl.fdc","_mob.fdc"}; /* of a tunnel */
-static int put_scene_file(Demo *d,Collect *c,const char *moment,const char *file,Span settings) {
+static int put_scene_as(Demo *d,Collect *c,const char *moment,const char *file,const char *own,Span settings) {
     const Span fdc=demo_find(d,lt_text(SCENES "%s/cut_data/%s",moment,file)); if (!fdc.p) lt_fail("%s not found",file);
-    const char *own=swap_tag(file,d->p->from,d->p->tag); const Span made=demo_scene(d,fdc,moment,own,settings,c);
+    const Span made=demo_scene(d,fdc,moment,own,settings,c);
     if (add_bytes(c,lt_text("@" DEMO_ARCHIVE "/" SCENES "%s/cut_data/%s",moment,own),made,d->p)) lt_fail("not enough memory");
     return 1;
 }
-/* The tunnel with the scenes in it, all or none: a camera without its tunnel shows nothing. */
-static int try_tunnel(Demo *d,Collect *c,const void *with) {
-    (void)with; const Pack *p=d->p; const char *own=lt_text("passage_%s",p->tag);
-    if (!cpk_get(&d->here,SCENES "ent/cut_data/ent_007_st007_cmn_cam.fdc") || !demo_find(d,lt_text(SCENES "ent/cut_data/ent_obj_passage_%s.fdc",p->from)).p || !demo_folder(d,c,lt_text("passage/passage_%s",p->from),0)) return 0;
+static int put_scene_file(Demo *d,Collect *c,const char *moment,const char *file,Span settings) { return put_scene_as(d,c,moment,file,swap_tag(file,d->p->from,d->p->tag),settings); }
+/* What a tunnel needs besides its packages; returns what its cameras show. */
+static Span tunnel_frame(Demo *d,Collect *c,const char *own) {
+    const Pack *p=d->p;
     const char *xml=lt_text("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n\t<model path=\"./%s.fpk\"/>\n</config>\n",own);
     if (add_bytes(c,lt_text("@" DEMO_ARCHIVE "/" THINGS "passage/%s/%s.xml",own,own),(Span){(uint8_t *)xml,strlen(xml)},p)) lt_fail("not enough memory");
     /* what the cameras show: as this game's own tunnel st007 has it, with the light of this one */
     size_t n, tracks; Part *part=parts_read(demo_here(d,SCENES "ent/cut_data/ent_007_st007_cmn_cam.fdc"),&n); Track *t=tracks_read(part[0].d,&tracks); Span settings={NULL,0};
     for (size_t i=0;i<tracks && !settings.p;++i) if (t[i].kind==TRACK_PICTURE && t[i].d.n==164) settings=span_copy(t[i].d);
     if (!settings.p || !replace(settings,"passage_st007",own)) lt_fail("this game's own tunnel is not understood");
+    return settings;
+}
+/* The tunnel with the scenes in it, all or none: a camera without its tunnel shows nothing. */
+static int try_tunnel(Demo *d,Collect *c,const void *with) {
+    (void)with; const Pack *p=d->p; const char *own=lt_text("passage_%s",p->tag);
+    if (!cpk_get(&d->here,SCENES "ent/cut_data/ent_007_st007_cmn_cam.fdc") || !demo_find(d,lt_text(SCENES "ent/cut_data/ent_obj_passage_%s.fdc",p->from)).p || !demo_folder(d,c,lt_text("passage/passage_%s",p->from),0)) return 0;
+    const Span settings=tunnel_frame(d,c,own);
     d->tunnel=1;
     for (int i=0;i<3;++i) put_scene_file(d,c,"ent",lt_text("ent_007_%s%s",p->from,walk_out[i]),i ? (Span){NULL,0} : settings);
     return put_scene_file(d,c,"ent",lt_text("ent_obj_passage_%s.fdc",p->from),(Span){NULL,0});
+}
+/* A tunnel that takes the place of one of the three every stadium without its own shares. */
+typedef struct { const char *file, *own; } SceneName;
+static int try_named(Demo *d,Collect *c,const void *with) { const SceneName *f=with; return put_scene_as(d,c,"ent",f->file,f->own,(Span){NULL,0}); }
+static int try_shared_tunnel(Demo *d,Collect *c,const void *with) {
+    (void)with; static const char *const which[]={"02","01","03"}; const Pack *p=d->p; const char *name=NULL, *own=lt_text("passage_%s",p->tag); LaterFile x; Dirs dirs={0}; int n=0;
+    for (;n<3 && !name;++n) if (demo_file(d,lt_text(THINGS "passage/passage_%s/#win/passage_%s.fpk",which[n],which[n]),&x) && x.size>4096) name=lt_text("passage_%s",which[n]);
+    if (!name || !cpk_get(&d->here,SCENES "ent/cut_data/ent_007_st007_cmn_cam.fdc")) return 0;
+    for (int i=0;i<4;++i) {
+        const char *file=i<2 ? name : "light_config", *end=i&1 ? ".fpkd" : ".fpk"; if (!demo_file(d,lt_text(THINGS "passage/%s/#win/%s%s",name,file,end),&x)) lt_fail("%s%s not found",file,end);
+        const char *to=lt_text("@" DEMO_ARCHIVE "/" THINGS "passage/%s/#Win/%s%s",own,i<2 ? own : file,end); Pk *k=demo_package(d,to,&x,0,NULL,NULL);
+        light_older(k,1); if (i==3) { LaterFile q; if (demo_file(d,lt_text(THINGS "passage/%s/#win/%s.fpk",name,file),&q)) glass_picture(d,c,k,to,&q); }
+        own_folders(&dirs,k,TUNNELS_AT,own_passage,p->tag);
+        if (add_bytes(c,to,pk_write(k),p)) lt_fail("not enough memory");
+    }
+    dir_add(&dirs,name,strlen(name),own_passage,p->tag); folder_pictures(d,c,&dirs,THINGS "passage/");
+    const Span settings=tunnel_frame(d,c,own); size_t parts, tracks; int put=0;
+    /* what puts it in place: this game's own such scene of st007 */
+    Part *part=parts_read(demo_here(d,SCENES "ent/cut_data/ent_007_st007_obj.fdc"),&parts); Track *t=tracks_read(part[0].d,&tracks);
+    for (size_t i=0;i<tracks;++i) if (t[i].kind==TRACK_THING) { t[i].d=span_copy(t[i].d); put+=replace(t[i].d,"passage_st007",own)>0; }
+    if (!put) lt_fail("this game's own tunnel is not understood");
+    part[0]=(Part){lt_text("cpk_dat/" SCENES "ent/cut_data/ent_obj_passage_%s.fdc",p->tag),tracks_write(t,tracks)};
+    if (add_bytes(c,lt_text("@" DEMO_ARCHIVE "/%s",part[0].name+8),parts_write(part,parts),p)) lt_fail("not enough memory");
+    d->shared=SHARED_TUNNEL;
+    for (int i=0;i<3;++i) { /* the walk: with its cameras and players, and who else is there when this game has them */
+        SceneName f={NULL,lt_text("ent_007_%s%s",p->tag,walk_out[i])};
+        for (int k=0;k<3 && !f.file;++k) { const char *at=lt_text("ent_007_passage%s%s",which[(n-1+k)%3],walk_out[i]); if (demo_file(d,lt_text(SCENES "ent/cut_data/%s",at),&x)) f.file=at; }
+        if (f.file && i==2) demo_try(d,c,try_named,&f,f.file);
+        else if (f.file) put_scene_as(d,c,"ent",f.file,f.own,i ? (Span){NULL,0} : settings);
+        else if (i<2) { /* it leaves them to its game: this one's for the same tunnel */
+            const Span fdc=demo_here(d,lt_text(SCENES "ent/cut_data/ent_007_%s%s",name[8]=='0' ? lt_text("passage%s",which[n-1]) : name,walk_out[i])); if (!fdc.p) lt_fail("%s not found",walk_out[i]);
+            Part *q=parts_read(fdc,&parts); Track *w=tracks_read(q[0].d,&tracks), *out=lt_get((tracks+1)*sizeof(*out)); size_t m=0; int lit=i;
+            for (size_t j=0;j<tracks;++j) {
+                if (w[j].kind==TRACK_PICTURE || (w[j].kind==TRACK_THING && strstr((char *)w[j].d.p+36,TUNNELS_AT))) continue;
+                if (w[j].kind==TRACK_CAMERA && !lit) { out[m++]=(Track){TRACK_PICTURE,settings}; lit=1; }
+                out[m++]=w[j];
+            }
+            q[0]=(Part){lt_text("cpk_dat/" SCENES "ent/cut_data/%s",f.own),tracks_write(out,m)};
+            if (add_bytes(c,lt_text("@" DEMO_ARCHIVE "/%s",q[0].name+8),parts_write(q,parts),p)) lt_fail("not enough memory");
+        }
+    }
+    static const char *const names[]={"judge","referee"}; int done=0;
+    for (int i=0;i<2 && !done;++i) { const SceneName f={lt_text("ent_007_passage%s_cmn_%s.fdc",which[n-1],names[i]),lt_text("ent_007_%s_cmn_judge.fdc",p->tag)}; if (demo_file(d,lt_text(SCENES "ent/cut_data/%s",f.file),&x)) done=demo_try(d,c,try_named,&f,f.file); }
+    return 1;
+}
+/* Whether the table of openings a pack brings plays `file` for a stadium with openings of its own: packs also hold scenes
+ * nothing plays. The later games' rows have ten files and ten conditions (value << 8 | kind; kind 1: the stadium). */
+static int table_plays(Span s,const char *file) {
+    if (s.n<56) return 0;
+    const uint32_t strings=r32(s,4), nb=r32(s,16), at_s=r32(s,32), at_b=r32(s,44), at_p=r32(s,52), n=r16(s,at_b+2); if (nb<2+2*(uint64_t)n) return 0;
+    const uint32_t total=(nb-2-2*n)/10; if (strings<n+10*(uint64_t)total) return 0;
+    for (uint32_t k=0;k<total;++k) {
+        int own=0;
+        for (uint32_t i=0;i<10;++i) { const uint32_t x=r16(s,at_b+2*(uint64_t)(nb-10*(total-k)+i)); own|=(x&255)==1 && x>>8!=0 && x>>8!=2; }
+        for (uint32_t i=0;own && i<10;++i) {
+            const uint32_t q=n+10*k+i, from=q ? r32(s,at_s+4*(uint64_t)(q-1)) : 0, to=r32(s,at_s+4*(uint64_t)q);
+            if (to>=from && to-from==strlen(file) && !memcmp(at(s,at_p+(uint64_t)from,to-from),file,to-from)) return 1;
+        }
+    }
+    return 0;
+}
+/* What lies around it, in scenes that take the place of st002's aerial opening; a pack without a table of openings shows it
+ * in every one, in the scene of the people on the pitch. `with`: receives how many scenes. */
+static int try_shared_around(Demo *d,Collect *c,const void *with) {
+    static const char *const sky[]={"df","dr","nf","nr"}, cut[]=SCENES "ent/cut_data"; const Pack *p=d->p; static Pack q; size_t *scenes=*(size_t *const *)with; int seen=0;
+    const Span table=demo_find(d,SCENES "ent/table_ent.bin"); const char *crowd="ent_001_view_st000_mob.fdc", *view="ent_001_view_st000_cam1.fdc", *home=NULL; const int every=!table.p;
+    for (int i=0;i<4 && !home;++i) {
+        const char *file=every ? crowd : lt_text("ent_obj_stadiumbg_st002_%s.fdc",sky[i]); const Span fdc=(every || table_plays(table,file)) ? demo_find(d,lt_text("%s/%s",cut,file)) : (Span){NULL,0}; if (!fdc.p) continue;
+        size_t parts, n; Part *part=parts_read(fdc,&parts); Track *t=tracks_read(part[0].d,&n);
+        for (size_t k=0;k<n && !home;++k) if (t[k].kind==TRACK_THING) {
+            const char *shows=lt_text("%.127s",(char *)track_older(t[k].kind,t[k].d).p+36), *in=bg_folder(shows); LaterFile x; if (!in) continue;
+            const char *name=base_name(shows), *dot=strrchr(name,'.'); if (dot && demo_file(d,lt_text(THINGS "%.8s/#win/%.*s.fpk",in+12,(int)(dot-name),name),&x) && x.size>4096) home=lt_text("%.5s",in+12);
+        }
+    }
+    if (!home || (every && !demo_find(d,lt_text("%s/%s",cut,view)).p)) return 0;
+    q=*p; snprintf(q.from,sizeof(q.from),"%s",home); d->p=&q; d->shared=SHARED_AROUND;
+    if (!demo_folder(d,c,lt_text("%s_bg",home),1)) return 0;
+    d->around=1;
+    for (int i=0;i<4;++i) for (int cam=0;cam<2;++cam) {
+        const char *form=cam ? "ent_001_aerial_%s_cam_%s.fdc" : "ent_obj_stadiumbg_%s_%s.fdc"; LaterFile x;
+        const SceneName f={every ? cam ? view : crowd : lt_text(form,"st002",sky[i]),lt_text(form,p->tag,sky[i])};
+        if ((every || cam || table_plays(table,f.file)) && demo_file(d,lt_text("%s/%s",cut,f.file),&x)) { const int ok=demo_try(d,c,try_named,&f,f.file); *scenes+=(size_t)ok; seen|=ok<<cam; }
+    }
+    if (seen!=3) lt_fail("its scenes cannot be used");
+    return 1;
 }
 /* The referees in it: "_cmn_judge" as here in some packs, "_cmn_referee" in Football Life. */
 static int try_referees(Demo *d,Collect *c,const void *with) {
@@ -831,19 +973,19 @@ static int try_referees(Demo *d,Collect *c,const void *with) {
 typedef struct { const char *moment, *file; } DemoFile;
 static int try_scene(Demo *d,Collect *c,const void *with) { const DemoFile *f=with; return put_scene_file(d,c,f->moment,f->file,(Span){NULL,0}); }
 static const char *const demo_moments[]={"ent","goal","result","timeup","end"}; /* change and mode have no moment here that shows one stadium's own */
-/* Everything of a later stadium that belongs in this game's scene archive. */
-static void demo_all(Demo *d,Collect *c,const char *game,const char *later) {
+/* Everything of a later stadium that belongs in this game's scene archive. Returns whether some of it had a name all stadiums share. */
+static int demo_all(Demo *d,Collect *c,const char *game,const char *mod) {
     const Pack *p=d->p;
     if (!cpk_open(&d->here,lt_text("%s/" DEMO_ARCHIVE,game),0)) lt_fail("the game's " DEMO_ARCHIVE " cannot be read");
-    DIR *dir=opendir(lt_text("%s/Data",later));
-    for (struct dirent *e;dir && (e=readdir(dir));) if (starts(e->d_name,"dt12") && ends(e->d_name,".cpk") && d->laters<8) d->laters+=(size_t)cpk_open(&d->later[d->laters],lt_text("%s/Data/%s",later,e->d_name),0);
-    if (dir) closedir(dir);
+    const LaterMatch start={.competition=-1,.scenes=1}; folder_match(&d->later[0],mod,p->from,&start); d->laters=1;
     d->around=demo_try(d,c,try_around,NULL,"what lies around it");
     if (d->around) demo_try(d,c,try_lights,NULL,"the light of its aerial opening");
-    if (d->around && !has_day(d)) { const size_t n=d->laters; if (demo_try(d,c,try_day,later,"its opening by day")) printf("Sidest: %s: its opening by day is among what the later game's fans bring\n",p->name); else d->laters=n; }
+    if (d->around) demo_try(d,c,try_day,NULL,"its opening by day");
+    size_t scenes=0, *count=&scenes;
+    if (!d->around) { d->around=demo_try(d,c,try_shared_around,&count,"what lies around it"); if (!d->around) scenes=0; d->p=p; d->shared=0; }
     d->tunnel=demo_try(d,c,try_tunnel,NULL,"its tunnel");
     if (d->tunnel) demo_try(d,c,try_referees,NULL,"the referees in its tunnel");
-    size_t scenes=0;
+    else { d->tunnel=demo_try(d,c,try_shared_tunnel,NULL,"its tunnel"); d->shared=0; }
     for (size_t m=0;m<sizeof(demo_moments)/sizeof(*demo_moments);++m) for (size_t a=0;a<d->laters;++a) for (size_t i=0;i<d->later[a].n;++i) {
         const CpkFile *f=&d->later[a].f[i]; const char *file=base_name(f->key), *dir_of=lt_text(SCENES "%s/cut_data/",demo_moments[m]); int first=1;
         if (!starts(f->key,dir_of) || !strstr(file,p->from) || !ends(file,".fdc") || strstr(file,"_env") || strstr(file,"passage") || starts(file,"ent_007_")) continue; /* light: try_lights */
@@ -851,6 +993,15 @@ static void demo_all(Demo *d,Collect *c,const char *game,const char *later) {
         const DemoFile with={demo_moments[m],file};
         if (first) scenes+=(size_t)demo_try(d,c,try_scene,&with,file);
     }
-    if (scenes || d->tunnel) printf("Sidest: %s (%s): %zu scenes from the later game%s%s\n",p->name,p->tag,scenes,d->around ? ", what lies around it" : "",d->tunnel ? ", its tunnel" : "");
+    const size_t before=scenes; static Pack any; any=*p; snprintf(any.from,sizeof(any.from),"st000"); d->p=&any; d->shared=SHARED_SCENE;
+    for (size_t i=0;i<d->later[0].n;++i) { /* the walk-out and the line-up of a stadium without scenes of its own */
+        const CpkFile *f=&d->later[0].f[i]; const char *file=base_name(f->key); const DemoFile with={"ent",file};
+        if (!starts(f->key,SCENES "ent/cut_data/ent_") || strchr(f->key+strlen(SCENES "ent/cut_data/"),'/') || !strstr(file,"_st000_") || !ends(file,".fdc") || strstr(file,"_env") || starts(file,"ent_007_") ||
+            collected(c,lt_text("@" DEMO_ARCHIVE "/" SCENES "ent/cut_data/%s",swap_tag(file,"st000",p->tag))) || !cpk_get(&d->here,f->key)) continue;
+        scenes+=(size_t)demo_try(d,c,try_scene,&with,file);
+    }
+    d->p=p; d->shared=0; const int shares=scenes>before;
+    if (scenes || d->tunnel) printf("Sidest: %s (%s): %zu scenes of its own%s%s\n",p->name,p->tag,scenes,d->around ? ", what lies around it" : "",d->tunnel ? ", its tunnel" : "");
+    return shares;
 }
 #endif
